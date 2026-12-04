@@ -86,6 +86,10 @@ describe('legacy frontend route migration', () => {
       '/dashboard?page=2#old'
     )
     expect(resolveLegacyRoute('/dashboard')).toBe(null)
+    expect(resolveLegacyRoute('/console/conversation-logs')).toBe(null)
+    expect(resolveLegacyRoute('/console/conversation-logs/?tab=exports')).toBe(
+      null
+    )
     expect(resolveLegacyRoute('/api/status')).toBe(null)
   })
 })

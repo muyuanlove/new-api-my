@@ -138,7 +138,6 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
             url: '/console/conversation-logs',
             icon: FileText,
             requiredRole: ROLE.SUPER_ADMIN,
-            reloadDocument: true,
           },
           {
             title: t('Model Status'),

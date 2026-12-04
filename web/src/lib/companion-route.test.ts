@@ -22,12 +22,12 @@ import { resolveCompanionRoute } from './companion-route'
 
 describe('companion document routes', () => {
   test('loads only the preserved companion pages and retains search and hash', () => {
-    expect(resolveCompanionRoute('/console/conversation-logs')).toBe(
-      '/console/conversation-logs'
-    )
+    expect(resolveCompanionRoute('/console/conversation-logs')).toBeNull()
     expect(
-      resolveCompanionRoute('/console/conversation-logs/?tab=exports#jobs')
-    ).toBe('/console/conversation-logs?tab=exports#jobs')
+      resolveCompanionRoute(
+        '/console/conversation-logs/content/?tab=exports#jobs'
+      )
+    ).toBe('/console/conversation-logs/content?tab=exports#jobs')
     expect(resolveCompanionRoute('/model-status')).toBe('/model-status')
   })
 

@@ -39,6 +39,9 @@ export default function CompanionApp() {
   const { t } = useTranslation();
   const publicPage =
     window.location.pathname.replace(/\/$/, '') === '/model-status';
+  const embedded =
+    window.location.pathname.replace(/\/$/, '') ===
+    '/console/conversation-logs/content';
   const [access, setAccess] = useState('loading');
   useEffect(() => {
     let active = true;
@@ -102,7 +105,7 @@ export default function CompanionApp() {
     content = (
       <Button
         onClick={() =>
-          window.location.assign(
+          (window.top || window).location.assign(
             '/sign-in?redirect=%2Fconsole%2Fconversation-logs',
           )
         }
@@ -121,22 +124,28 @@ export default function CompanionApp() {
     );
   return (
     <main className='min-h-screen p-4 md:p-6'>
-      <header className='mb-4 flex flex-wrap items-center justify-between gap-3'>
-        <Typography.Title heading={4}>New API</Typography.Title>
-        <Space wrap>
-          <Button onClick={() => window.location.assign('/dashboard/overview')}>
-            {t('Dashboard')}
-          </Button>
-          <Button
-            onClick={() => window.location.assign('/console/conversation-logs')}
-          >
-            {t('会话日志')}
-          </Button>
-          <Button onClick={() => window.location.assign('/model-status')}>
-            {t('模型状态')}
-          </Button>
-        </Space>
-      </header>
+      {!embedded && (
+        <header className='mb-4 flex flex-wrap items-center justify-between gap-3'>
+          <Typography.Title heading={4}>New API</Typography.Title>
+          <Space wrap>
+            <Button
+              onClick={() => window.location.assign('/dashboard/overview')}
+            >
+              {t('Dashboard')}
+            </Button>
+            <Button
+              onClick={() =>
+                window.location.assign('/console/conversation-logs')
+              }
+            >
+              {t('会话日志')}
+            </Button>
+            <Button onClick={() => window.location.assign('/model-status')}>
+              {t('模型状态')}
+            </Button>
+          </Space>
+        </header>
+      )}
       <React.Suspense fallback={<Spin spinning aria-label={t('Loading...')} />}>
         {content}
       </React.Suspense>

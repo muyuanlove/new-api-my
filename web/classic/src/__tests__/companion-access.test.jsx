@@ -36,24 +36,22 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 function setUser(role) {
-  useAuthStore
-    .getState()
-    .auth.setBundle({
-      access_token: 'test-memory-token',
-      token_type: 'Bearer',
-      access_expires_at: Math.floor(Date.now() / 1000) + 600,
-      user: { id: 42, username: 'operator', role },
-      session: {
-        sid: 'test-session',
-        current: true,
-        login_method: 'password',
-        ip: '127.0.0.1',
-        user_agent: 'test',
-        created_at: 1,
-        last_active_at: 1,
-        expires_at: Math.floor(Date.now() / 1000) + 600,
-      },
-    });
+  useAuthStore.getState().auth.setBundle({
+    access_token: 'test-memory-token',
+    token_type: 'Bearer',
+    access_expires_at: Math.floor(Date.now() / 1000) + 600,
+    user: { id: 42, username: 'operator', role },
+    session: {
+      sid: 'test-session',
+      current: true,
+      login_method: 'password',
+      ip: '127.0.0.1',
+      user_agent: 'test',
+      created_at: 1,
+      last_active_at: 1,
+      expires_at: Math.floor(Date.now() / 1000) + 600,
+    },
+  });
 }
 test('anonymous users see sign-in without issuing storage requests', async () => {
   const request = vi.fn();
@@ -70,5 +68,20 @@ test('non-root users cannot mount the storage management page or fetch its data'
   expect(
     await screen.findByText('No permission to perform this action'),
   ).toBeVisible();
+  expect(request).not.toHaveBeenCalled();
+});
+
+test('embedded content omits standalone navigation and still denies non-root access', async () => {
+  window.history.replaceState({}, '', '/console/conversation-logs/content');
+  setUser(10);
+  const request = vi.fn();
+  api.defaults.adapter = request;
+  render(<CompanionApp />);
+  expect(
+    await screen.findByText('No permission to perform this action'),
+  ).toBeVisible();
+  expect(
+    screen.queryByRole('button', { name: 'Dashboard' }),
+  ).not.toBeInTheDocument();
   expect(request).not.toHaveBeenCalled();
 });

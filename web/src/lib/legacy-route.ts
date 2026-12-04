@@ -72,6 +72,8 @@ export function resolveLegacyRoute(rawHref: string): string | null {
   }
 
   const pathname = normalizeLegacyPath(source.pathname)
+  // The fork's storage page is now part of the authenticated console.
+  if (pathname === '/console/conversation-logs') return null
   if (pathname === '/login') {
     return buildTargetHref('/sign-in', source)
   }

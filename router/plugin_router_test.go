@@ -1135,11 +1135,16 @@ func TestWebFallbackDoesNotCacheMissingAPIOrAssets(t *testing.T) {
 			assert.NotContains(t, response.Header().Get("Cache-Control"), "604800")
 		})
 	}
+	for _, path := range []string{"/console/conversation-logs", "/console/conversation-logs/", "/console/conversation-logs?tab=exports"} {
+		page := performPluginRequest(outer, http.MethodGet, path)
+		assert.Equal(t, http.StatusOK, page.Code)
+		assert.Equal(t, "dashboard", page.Body.String(), "conversation logs must retain the modern console shell")
+	}
 	page := performPluginRequest(outer, http.MethodGet, "/security")
 	assert.Equal(t, http.StatusOK, page.Code)
 	assert.Equal(t, "dashboard", page.Body.String())
 	assert.Equal(t, "no-cache", page.Header().Get("Cache-Control"))
-	for _, path := range []string{"/console/conversation-logs", "/console/conversation-logs/", "/model-status"} {
+	for _, path := range []string{"/console/conversation-logs/content", "/console/conversation-logs/content/", "/model-status"} {
 		page := performPluginRequest(outer, http.MethodGet, path)
 		assert.Equal(t, http.StatusOK, page.Code)
 		assert.Equal(t, "conversation companion", page.Body.String())
