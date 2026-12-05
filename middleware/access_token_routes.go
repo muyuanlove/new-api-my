@@ -58,9 +58,6 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"GET /api/verify/methods":             accessTokenAnyRule,
 	"POST /api/verify":                    accessTokenAnyRule,
 
-	"GET /api/model-status":             accessTokenAnyRule,
-	"GET /api/model-status/today-usage": accessTokenAnyRule,
-
 	// Full conversation payloads and storage credentials are root-dashboard
 	// operations; generic usage-log PAT scopes must not grant access to them.
 	"GET /api/conversation_logs/summary":                   accessTokenSessionRule,

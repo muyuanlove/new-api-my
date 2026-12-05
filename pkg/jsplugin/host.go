@@ -15,7 +15,6 @@ import (
 var reservedRouteNamespaces = []string{
 	"/assets",
 	"/classic-assets",
-	"/model-status",
 	"/setup",
 	"/v1/tasks",
 	"/console",

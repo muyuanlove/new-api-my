@@ -1126,7 +1126,7 @@ func performPluginRequest(handler http.Handler, method, path string) *httptest.R
 func TestWebFallbackDoesNotCacheMissingAPIOrAssets(t *testing.T) {
 	outer := gin.New()
 	SetWebRouter(outer, WebAssets{IndexPage: []byte("dashboard"), ClassicIndexPage: []byte("conversation companion")}, func(c *gin.Context) { c.Next() })
-	for _, path := range []string{"/api/user/token/status", "/api/audit/self?p=1", "/v1/missing", "/assets/missing.js", "/classic-assets/missing.js"} {
+	for _, path := range []string{"/api/user/token/status", "/api/audit/self?p=1", "/v1/missing", "/assets/missing.js", "/classic-assets/missing.js", "/api/model-status", "/api/model-status/today-usage"} {
 		t.Run(path, func(t *testing.T) {
 			response := performPluginRequest(outer, http.MethodGet, path)
 			assert.Equal(t, http.StatusNotFound, response.Code)
@@ -1144,12 +1144,24 @@ func TestWebFallbackDoesNotCacheMissingAPIOrAssets(t *testing.T) {
 	assert.Equal(t, http.StatusOK, page.Code)
 	assert.Equal(t, "dashboard", page.Body.String())
 	assert.Equal(t, "no-cache", page.Header().Get("Cache-Control"))
-	for _, path := range []string{"/console/conversation-logs/content", "/console/conversation-logs/content/", "/model-status"} {
+	for _, path := range []string{"/console/conversation-logs/content", "/console/conversation-logs/content/"} {
 		page := performPluginRequest(outer, http.MethodGet, path)
 		assert.Equal(t, http.StatusOK, page.Code)
 		assert.Equal(t, "conversation companion", page.Body.String())
 		assert.Equal(t, "no-cache", page.Header().Get("Cache-Control"))
 	}
+}
+
+func TestRemovedModelStatusRoutes(t *testing.T) {
+	outer := gin.New()
+	SetApiRouter(outer)
+	SetWebRouter(outer, WebAssets{IndexPage: []byte("dashboard"), ClassicIndexPage: []byte("conversation companion")}, func(c *gin.Context) { c.Next() })
+	for _, path := range []string{"/api/model-status", "/api/model-status/today-usage"} {
+		response := performPluginRequest(outer, http.MethodGet, path)
+		assert.Equal(t, http.StatusNotFound, response.Code, path)
+	}
+	page := performPluginRequest(outer, http.MethodGet, "/model-status")
+	assert.Equal(t, "dashboard", page.Body.String(), "removed pages use the modern not-found route, not the companion")
 }
 
 func TestWebCompanionAssetsRemainSeparateFromModernBundle(t *testing.T) {

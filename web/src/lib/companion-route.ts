@@ -17,10 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 const companionOrigin = 'https://companion-route.invalid'
-const companionPaths = new Set([
-  '/console/conversation-logs/content',
-  '/model-status',
-])
+const companionPaths = new Set(['/console/conversation-logs/content'])
 
 // A client-side navigation must load the companion HTML rather than rendering
 // the modern SPA's not-found page (or its legacy /console/* redirect).

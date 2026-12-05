@@ -7835,7 +7835,6 @@
     "Detection Score Threshold": "识别打分阈值",
     "Weighted score required to be recognized as Claude Code (default 4, range 1-13). Higher = stricter. Signals: system prompt +4, x-stainless suite +3, valid anthropic-beta +2, metadata.user_id +2, UA +1, x-app +1.": "认定为 Claude Code 所需的加权总分（默认 4，范围 1-13），越高越严格。信号分值：system prompt +4、x-stainless 全套 +3、合法 anthropic-beta +2、metadata.user_id +2、UA +1、x-app +1。",
     "Conversation Logs": "会话日志",
-    "Model Status": "模型状态",
     "Capture conversation data": "采集对话数据",
     "Store Responses and Messages request and response content in the dedicated log database.": "将 Responses 和 Messages 的请求与响应内容保存到独立日志库。"
   }

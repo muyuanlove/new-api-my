@@ -72,7 +72,7 @@ func setFrontendRouter(router *gin.Engine, frontendFS static.ServeFileSystem, in
 			}
 			c.Header("Cache-Control", "no-cache")
 			switch strings.TrimSuffix(c.Request.URL.Path, "/") {
-			case "/console/conversation-logs/content", "/model-status":
+			case "/console/conversation-logs/content":
 				c.Data(http.StatusOK, "text/html; charset=utf-8", classicIndexPage)
 			default:
 				c.Data(http.StatusOK, "text/html; charset=utf-8", indexPage)

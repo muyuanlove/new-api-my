@@ -7821,7 +7821,6 @@
     "{{on}} of {{total}} on": "Включено {{on}} из {{total}}",
     "Empty Response": "Пустой ответ",
     "Conversation Logs": "Conversation Logs",
-    "Model Status": "Model Status",
     "Capture conversation data": "Capture conversation data",
     "Store Responses and Messages request and response content in the dedicated log database.": "Store Responses and Messages request and response content in the dedicated log database.",
     "Client Restriction": "Client Restriction",

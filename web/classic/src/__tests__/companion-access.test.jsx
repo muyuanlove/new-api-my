@@ -18,11 +18,12 @@ For commercial licensing, please contact support@quantumnous.com
 */
 
 import React from 'react';
-import { cleanup, render, screen } from '@testing-library/react';
+import { cleanup, render, renderHook, screen } from '@testing-library/react';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { useAuthStore } from '@/stores/auth-store';
 import { api } from '@/lib/http-client';
 import CompanionApp from '../CompanionApp';
+import { useNavigation } from '../hooks/common/useNavigation';
 
 const originalAdapter = api.defaults.adapter;
 beforeEach(() => {
@@ -53,6 +54,15 @@ function setUser(role) {
     },
   });
 }
+test('legacy header settings cannot restore the removed model status entry', () => {
+  const { result } = renderHook(() =>
+    useNavigation((key) => key, '', { modelStatus: true, console: true }),
+  );
+  expect(result.current.mainNavLinks.map((link) => link.to)).toEqual([
+    '/console',
+  ]);
+});
+
 test('anonymous users see sign-in without issuing storage requests', async () => {
   const request = vi.fn();
   api.defaults.adapter = request;

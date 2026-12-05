@@ -28,7 +28,6 @@ describe('companion document routes', () => {
         '/console/conversation-logs/content/?tab=exports#jobs'
       )
     ).toBe('/console/conversation-logs/content?tab=exports#jobs')
-    expect(resolveCompanionRoute('/model-status')).toBe('/model-status')
   })
 
   test('does not redirect modern routes, lookalikes, assets or external URLs', () => {
@@ -36,6 +35,9 @@ describe('companion document routes', () => {
       '/dashboard',
       '/console/channel',
       '/console/conversation-logs/extra',
+      '/model-status',
+      '/model-status/',
+      '/model-status?hours=24',
       '/model-status-other',
       '/classic-assets/index.js',
       '//other.example/model-status',

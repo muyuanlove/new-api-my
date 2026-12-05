@@ -94,6 +94,24 @@ function sidebarFor(admin?: object, user?: object, canConfigure = true) {
   return result
 }
 
+describe('admin sidebar entries', () => {
+  it('omits Model Status while retaining root-only Conversation Logs', () => {
+    const { result } = renderHook(() => useSidebarData())
+    const items = result.current.navGroups.find(
+      (group) => group.id === 'admin'
+    )?.items
+    expect(items).not.toContainEqual(
+      expect.objectContaining({ url: '/model-status' })
+    )
+    expect(items).toContainEqual(
+      expect.objectContaining({
+        url: '/console/conversation-logs',
+        requiredRole: ROLE.SUPER_ADMIN,
+      })
+    )
+  })
+})
+
 describe('security sidebar visibility', () => {
   it('old configurations show Security & Access immediately after Profile and keep API Keys', () => {
     const { result } = sidebarFor(

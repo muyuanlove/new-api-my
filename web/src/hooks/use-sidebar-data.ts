@@ -140,12 +140,6 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
             requiredRole: ROLE.SUPER_ADMIN,
           },
           {
-            title: t('Model Status'),
-            url: '/model-status',
-            icon: Activity,
-            reloadDocument: true,
-          },
-          {
             title: t('Channels'),
             url: '/channels',
             icon: Radio,

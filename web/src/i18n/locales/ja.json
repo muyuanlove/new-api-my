@@ -7821,7 +7821,6 @@
     "{{on}} of {{total}} on": "{{total}} 件中 {{on}} 件オン",
     "Empty Response": "空応答",
     "Conversation Logs": "Conversation Logs",
-    "Model Status": "Model Status",
     "Capture conversation data": "Capture conversation data",
     "Store Responses and Messages request and response content in the dedicated log database.": "Store Responses and Messages request and response content in the dedicated log database.",
     "Client Restriction": "Client Restriction",

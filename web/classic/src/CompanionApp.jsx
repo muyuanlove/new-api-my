@@ -28,40 +28,18 @@ import { useTranslation } from 'react-i18next';
 import { resolveAuthentication, clearAuthentication } from '@/lib/auth-session';
 import { subscribeAuthSessionEvents } from '@/lib/auth-session-sync';
 import { useAuthStore } from '@/stores/auth-store';
-import { api } from '@/lib/http-client';
-import { setStatusData } from './helpers/data';
 const ConversationLog = React.lazy(() => import('./pages/ConversationLog'));
-const ModelStatus = React.lazy(() => import('./pages/ModelStatus'));
 
 // Only the fork-specific pages use this bundle. Login, account management and
 // the rest of the console remain on the latest upstream frontend.
 export default function CompanionApp() {
   const { t } = useTranslation();
-  const publicPage =
-    window.location.pathname.replace(/\/$/, '') === '/model-status';
   const embedded =
     window.location.pathname.replace(/\/$/, '') ===
     '/console/conversation-logs/content';
   const [access, setAccess] = useState('loading');
   useEffect(() => {
     let active = true;
-    if (publicPage) {
-      api
-        .get('/api/status')
-        .then((response) => {
-          if (active && response.data.success)
-            setStatusData(response.data.data);
-        })
-        .catch(() => {
-          // The public status board can still show model health if site metadata fails.
-        })
-        .finally(() => {
-          if (active) setAccess('public');
-        });
-      return () => {
-        active = false;
-      };
-    }
     resolveAuthentication().then((outcome) => {
       if (!active) return;
       if (outcome.kind === 'authenticated') {
@@ -87,10 +65,9 @@ export default function CompanionApp() {
       unsubscribe();
       unsubscribeEvents();
     };
-  }, [publicPage]);
+  }, []);
 
   let content = <Spin spinning aria-label={t('Loading...')} />;
-  if (access === 'public') content = <ModelStatus />;
   if (access === 'root') content = <ConversationLog />;
   if (access === 'forbidden')
     content = (
@@ -139,9 +116,6 @@ export default function CompanionApp() {
               }
             >
               {t('会话日志')}
-            </Button>
-            <Button onClick={() => window.location.assign('/model-status')}>
-              {t('模型状态')}
             </Button>
           </Space>
         </header>

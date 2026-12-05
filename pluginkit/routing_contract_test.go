@@ -306,7 +306,7 @@ func configureTestHost(t *testing.T, host Host) {
 
 func TestDeclarativeRouteValidationProtectsNamespacesAndCanonicalSyntax(t *testing.T) {
 	configureTestHost(t, Host{
-		ReservedRouteNamespaces: []string{"/assets", "/classic-assets", "/v1/tasks", "/console", "/model-status", "/request-processing", "/security"},
+		ReservedRouteNamespaces: []string{"/assets", "/classic-assets", "/v1/tasks", "/console", "/request-processing", "/security"},
 		ReservedKeys:            NewAPIReservedKeys(),
 	})
 	tests := []struct {
@@ -323,11 +323,6 @@ func TestDeclarativeRouteValidationProtectsNamespacesAndCanonicalSyntax(t *testi
 			name:          "classic companion assets",
 			route:         Route{Method: "GET", Path: "/classic-assets/index.js", Type: RouteTypeQuery, Render: "native"},
 			expectedError: "reserved namespace /classic-assets",
-		},
-		{
-			name:          "model status page",
-			route:         Route{Method: "GET", Path: "/model-status", Type: RouteTypeQuery, Render: "native"},
-			expectedError: "reserved namespace /model-status",
 		},
 		{
 			name:          "generic task management",
@@ -416,7 +411,7 @@ func TestDeclarativeRouteValidationProtectsNamespacesAndCanonicalSyntax(t *testi
 		},
 	}
 
-	for _, key := range []string{"classic-assets", "model-status"} {
+	for _, key := range []string{"classic-assets"} {
 		t.Run("reserved companion key "+key, func(t *testing.T) {
 			_, err := CompilePlugin(routingTestPluginSource(key, 0, `["model"]`, "", ""), Options{})
 			require.ErrorContains(t, err, "reserved path segment")
@@ -600,12 +595,12 @@ export const protocols = {
 
 func TestReservedNamespaceChecksUseSegmentBoundaries(t *testing.T) {
 	configureTestHost(t, Host{
-		ReservedRouteNamespaces: []string{"/assets", "/classic-assets", "/v1/tasks", "/console", "/model-status"},
+		ReservedRouteNamespaces: []string{"/assets", "/classic-assets", "/v1/tasks", "/console"},
 		ReservedKeys:            NewAPIReservedKeys(),
 	})
 	// The host namespaces the outer router reveals, /api among them, are
 	// decided at admission, so these routes compile.
-	for _, routePath := range []string{"/classic-assets-extra/jobs", "/model-status-history/jobs", "/apiary/jobs", "/api/plugin", "/api/:version/jobs", "/api/v3/contents/generations/tasks", "/api/common/v3/submit_task_v2"} {
+	for _, routePath := range []string{"/classic-assets-extra/jobs", "/apiary/jobs", "/api/plugin", "/api/:version/jobs", "/api/v3/contents/generations/tasks", "/api/common/v3/submit_task_v2"} {
 		meta := Meta{
 			APIVersion: 1,
 			Key:        "apiary",
