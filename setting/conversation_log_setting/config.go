@@ -298,14 +298,16 @@ type ConversationLogSetting struct {
 	// retain their originals so no debuggable/exportable data is lost.
 	RetainOriginalBodies bool `json:"retain_original_bodies"`
 
-	// RetentionDeleteUnexported controls whether RetentionDays time-based
-	// cleanup may delete records that have NOT been exported yet
-	// (exported_at = 0). Default false: time cleanup only removes
-	// already-exported records, so not-yet-trained data is never deleted by
-	// age (pair with auto-export so aged records get exported and become
-	// deletable). Set true for the legacy behaviour of deleting by age
-	// regardless of export status.
+	// RetentionDeleteUnexported allows age-based row cleanup to permanently
+	// delete unexported records. Default false. This does not authorize capacity
+	// cleanup or automatic partition drops.
 	RetentionDeleteUnexported bool `json:"retention_delete_unexported"`
+
+	// CapacityDeleteUnexported independently allows capacity-based row cleanup
+	// to permanently delete unexported records, including failed multi-bucket
+	// backups. Default false even when legacy age-based deletion is enabled.
+	// Automatic partition drops always preserve every unexported row.
+	CapacityDeleteUnexported bool `json:"capacity_delete_unexported"`
 
 	// AutoVacuumFullEnabled enables a periodic VACUUM FULL on the conversation
 	// log table (PostgreSQL only) to physically reclaim disk space after
@@ -404,6 +406,7 @@ var conversationLogSetting = ConversationLogSetting{
 	WriteFlushIntervalMs:         defaultWriteFlushIntervalMs,
 	CaptureMaxBytesPerRequest:    defaultCaptureMaxBytes,
 	CaptureGlobalMaxBytes:        defaultCaptureGlobalMaxBytes,
+	CapacityDeleteUnexported:     false,
 
 	AutoVacuumFullEnabled:               defaultAutoVacuumFullEnabled,
 	AutoVacuumFullMinBloatRatio:         defaultAutoVacuumFullMinBloatRatio,

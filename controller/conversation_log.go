@@ -45,6 +45,7 @@ func GetConversationLogSummary(c *gin.Context) {
 		"summary":                     summary,
 		"settings":                    setting,
 		"disk_space":                  service.BuildConversationLogDiskSpaceStatus(setting),
+		"capacity":                    service.BuildConversationLogCapacityStatus(setting),
 		"export_batch_recommendation": service.BuildConversationExportBatchRecommendation(summary),
 		"export_batch_size_bounds": gin.H{
 			"min": minBatch,
@@ -229,6 +230,7 @@ func UpdateConversationLogSettings(c *gin.Context) {
 		RetainOriginalBodies                *bool  `json:"retain_original_bodies"`
 		CrossSessionToolFill                *bool  `json:"cross_session_tool_fill"`
 		RetentionDeleteUnexported           *bool  `json:"retention_delete_unexported"`
+		CapacityDeleteUnexported            *bool  `json:"capacity_delete_unexported"`
 		CaptureMaxBytesPerRequest           *int64 `json:"capture_max_bytes_per_request"`
 		CaptureGlobalMaxBytes               *int64 `json:"capture_global_max_bytes"`
 		PartitionAheadHours                 *int   `json:"partition_ahead_hours"`
@@ -501,6 +503,12 @@ func UpdateConversationLogSettings(c *gin.Context) {
 	}
 	if req.RetentionDeleteUnexported != nil {
 		if err := model.UpdateOption("conversation_log_setting.retention_delete_unexported", strconv.FormatBool(*req.RetentionDeleteUnexported)); err != nil {
+			common.ApiError(c, err)
+			return
+		}
+	}
+	if req.CapacityDeleteUnexported != nil {
+		if err := model.UpdateOption("conversation_log_setting.capacity_delete_unexported", strconv.FormatBool(*req.CapacityDeleteUnexported)); err != nil {
 			common.ApiError(c, err)
 			return
 		}

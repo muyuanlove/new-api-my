@@ -19,6 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Banner,
   Button,
   Card,
   Col,
@@ -127,6 +128,7 @@ const defaultSettings = {
   retain_original_bodies: false,
   cross_session_tool_fill: true,
   retention_delete_unexported: false,
+  capacity_delete_unexported: false,
   capture_max_bytes_per_request: 16 * MiB,
   capture_global_max_bytes: 4096 * MiB,
   partition_ahead_hours: 6,
@@ -447,6 +449,7 @@ const ConversationLog = () => {
   );
   const [summary, setSummary] = useState(null);
   const [diskSpace, setDiskSpace] = useState(null);
+  const [capacityStatus, setCapacityStatus] = useState(null);
   const [batchRecommendationHint, setBatchRecommendationHint] = useState(null);
   const [batchSizeBounds, setBatchSizeBounds] = useState(
     defaultBatchSizeBounds,
@@ -605,6 +608,7 @@ const ConversationLog = () => {
         const bounds = payload.export_batch_size_bounds || {};
         setSummary(payload.summary);
         setDiskSpace(payload.disk_space || null);
+        setCapacityStatus(payload.capacity || null);
         setBatchRecommendationHint(payload.export_batch_recommendation || null);
         setBatchSizeBounds({
           min: Number(bounds.min || defaultBatchSizeBounds.min),
@@ -637,6 +641,7 @@ const ConversationLog = () => {
         const bounds = payload.export_batch_size_bounds || {};
         setSummary(payload.summary);
         setDiskSpace(payload.disk_space || null);
+        setCapacityStatus(payload.capacity || null);
         setBatchRecommendationHint(payload.export_batch_recommendation || null);
         setBatchSizeBounds({
           min: Number(bounds.min || defaultBatchSizeBounds.min),
@@ -776,6 +781,26 @@ const ConversationLog = () => {
     }
   };
 
+  const updateUnexportedDeletion = (field, value, warning) => {
+    // Form.Switch convert keeps user toggles off until explicit confirmation.
+    // setValue in onOk bypasses convert and updates the confirmed form value.
+    if (!value) {
+      setSettings((prev) => ({ ...prev, [field]: false }));
+      return;
+    }
+    Modal.confirm({
+      title: t('Enable deletion of unexported data?'),
+      content: warning,
+      okText: t('Enable dangerous cleanup'),
+      cancelText: t('取消'),
+      okType: 'danger',
+      onOk: () => {
+        setSettings((prev) => ({ ...prev, [field]: true }));
+        settingsFormRef.current?.setValue(field, true);
+      },
+    });
+  };
+
   const setCaptureEnabledFormValue = (value) => {
     settingsFormRef.current?.setValues({
       ...(settingsFormRef.current?.getValues?.() || {}),
@@ -888,7 +913,7 @@ const ConversationLog = () => {
     Modal.confirm({
       title: t('回填不合规记录'),
       content: t(
-        '将重新扫描所有"合规且未导出"的记录，把不满足会话准入规则（单轮 / 无工具调用）的记录重新归类为"不合规"，使其退出导出积压并允许分区回收。操作幂等，可重复执行。',
+        'Reclassify unexported valid records that fail session admission as non-compliant. This does not mark them exported or allow automatic partition cleanup. The operation is idempotent.',
       ),
       okText: t('开始回填'),
       cancelText: t('取消'),
@@ -1519,6 +1544,28 @@ const ConversationLog = () => {
 
   return (
     <div className='mt-[60px] px-2 pb-6 flex flex-col gap-3'>
+      {capacityStatus?.max_bytes > 0 &&
+        (capacityStatus.capture_paused ||
+          capacityStatus.available === false) && (
+          <Banner
+            type='warning'
+            closeIcon={null}
+            title={t('Conversation capture paused by capacity protection')}
+            description={
+              capacityStatus.available === false
+                ? t(
+                    'Capacity statistics are unavailable. New capture and write admission are paused until statistics recover; exports and backups continue.',
+                  )
+                : t(
+                    'Storage {{used}} / {{limit}}. New capture and write admission are paused; exports and backups continue. Capture resumes after cleanup reduces usage below the limit. Cached statistics and accepted in-flight writes can exceed this soft watermark.',
+                    {
+                      used: formatBytes(capacityStatus.storage_bytes),
+                      limit: formatBytes(capacityStatus.max_bytes),
+                    },
+                  )
+            }
+          />
+        )}
       <Tabs type='line' defaultActiveKey='records'>
         <Tabs.TabPane tab={t('会话日志')} itemKey='records'>
           <div className='flex flex-col gap-3'>
@@ -1863,6 +1910,9 @@ const ConversationLog = () => {
                       <Form.InputNumber
                         field='max_storage_gb'
                         label={t('最大存储限制')}
+                        extraText={t(
+                          '0 disables the capacity limit. At the limit, new capture and write admission pause until cleanup frees space. Cached statistics and accepted in-flight writes can exceed this soft watermark; statistics errors pause admission.',
+                        )}
                         min={0}
                         step={1}
                         suffix='GB'
@@ -2038,21 +2088,53 @@ const ConversationLog = () => {
                     title={t('数据保留与质量')}
                     desc={t('到期清理策略，以及是否保留原始多份正文')}
                   />
+                  <Banner
+                    type='warning'
+                    closeIcon={null}
+                    description={t(
+                      'Automatic partition drops always preserve every unexported row, including invalid and non-compliant records, regardless of either dangerous cleanup switch.',
+                    )}
+                  />
                   <Row gutter={16}>
                     <Col xs={24} sm={12} lg={8}>
                       <Form.Switch
                         field='retention_delete_unexported'
+                        convert={() => false}
                         label={t('时间清理删除未导出数据')}
                         checkedText={t('开')}
                         uncheckedText={t('关')}
                         extraText={t(
-                          '默认关：到期清理只删已导出记录，避免误删未训练数据。开启则按时间删除（含未导出）',
+                          'Off by default. Age cleanup deletes only exported rows. Enabling permanently deletes expired unexported data, including failed multi-bucket backups. This does not authorize capacity cleanup.',
                         )}
                         onChange={(value) =>
-                          setSettings({
-                            ...settings,
-                            retention_delete_unexported: value === true,
-                          })
+                          updateUnexportedDeletion(
+                            'retention_delete_unexported',
+                            value,
+                            t(
+                              'Off by default. Age cleanup deletes only exported rows. Enabling permanently deletes expired unexported data, including failed multi-bucket backups. This does not authorize capacity cleanup.',
+                            ),
+                          )
+                        }
+                      />
+                    </Col>
+                    <Col xs={24} sm={12} lg={8}>
+                      <Form.Switch
+                        field='capacity_delete_unexported'
+                        convert={() => false}
+                        label={t('Capacity cleanup may delete unexported data')}
+                        checkedText={t('开')}
+                        uncheckedText={t('关')}
+                        extraText={t(
+                          'Off by default. Capacity cleanup deletes only exported rows. Enabling permanently deletes unexported data to free space, including records whose backup failed in any S3 bucket. Lost data cannot be recovered.',
+                        )}
+                        onChange={(value) =>
+                          updateUnexportedDeletion(
+                            'capacity_delete_unexported',
+                            value,
+                            t(
+                              'Off by default. Capacity cleanup deletes only exported rows. Enabling permanently deletes unexported data to free space, including records whose backup failed in any S3 bucket. Lost data cannot be recovered.',
+                            ),
+                          )
                         }
                       />
                     </Col>

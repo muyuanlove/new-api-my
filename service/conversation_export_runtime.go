@@ -45,12 +45,12 @@ type ConversationExportRuntimeStats struct {
 	ReserveCores          int   `json:"reserve_cores"`
 
 	// Adaptive governor decision.
-	Adaptive           bool    `json:"adaptive"`
-	AdaptivePressure   string  `json:"adaptive_pressure,omitempty"`
-	AdaptiveMode       string  `json:"adaptive_mode,omitempty"`
-	AdaptiveReason     string  `json:"adaptive_reason,omitempty"`
-	EwmaCPU            float64 `json:"ewma_cpu"`
-	EwmaMemory         float64 `json:"ewma_memory"`
+	Adaptive         bool    `json:"adaptive"`
+	AdaptivePressure string  `json:"adaptive_pressure,omitempty"`
+	AdaptiveMode     string  `json:"adaptive_mode,omitempty"`
+	AdaptiveReason   string  `json:"adaptive_reason,omitempty"`
+	EwmaCPU          float64 `json:"ewma_cpu"`
+	EwmaMemory       float64 `json:"ewma_memory"`
 
 	// Live export activity (zeroed when idle).
 	ActiveJobs          int     `json:"active_jobs"`
@@ -194,6 +194,31 @@ func (j *exportLiveJob) observeProgress(scanned, exported, uncompressed int64) {
 		j.rateWindowScanned = scanned
 		j.rateWindowBytes = uncompressed
 	}
+}
+
+type exportHostResourceSample struct {
+	cpuPercent    float64
+	memoryPercent float64
+	freeBytes     uint64
+	totalBytes    uint64
+}
+
+// Keep the last CPU reading if sampling fails; unavailable memory remains zero,
+// matching the governor's existing unknown-memory fallback.
+func sampleExportHostResources(previousCPU float64) exportHostResourceSample {
+	sample := exportHostResourceSample{cpuPercent: previousCPU}
+	if percents, err := cpu.Percent(0, false); err == nil && len(percents) > 0 {
+		sample.cpuPercent = percents[0]
+	}
+	if memInfo, err := mem.VirtualMemory(); err == nil && memInfo != nil {
+		sample.memoryPercent = memInfo.UsedPercent
+		sample.freeBytes = memInfo.Available
+		if sample.freeBytes == 0 {
+			sample.freeBytes = memInfo.Free
+		}
+		sample.totalBytes = memInfo.Total
+	}
+	return sample
 }
 
 func sampleHostMemoryTotalBytes() uint64 {

@@ -7,8 +7,6 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/setting/conversation_log_setting"
-	"github.com/shirou/gopsutil/cpu"
-	"github.com/shirou/gopsutil/mem"
 )
 
 // Adaptive export resource control.
@@ -74,6 +72,11 @@ type exportResourcePlan struct {
 
 type exportResourceGovernor struct {
 	mu sync.Mutex
+
+	// Optional instance-local sampler; nil uses live host metrics. Set before use.
+	sampleResources func(previousCPU float64) exportHostResourceSample
+	// Optional instance-local clock; nil uses time.Now. Set before use.
+	now func() time.Time
 
 	ewmaCPU    float64
 	ewmaMem    float64
@@ -234,25 +237,22 @@ func (g *exportResourceGovernor) refresh(force bool) exportResourcePlan {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
-	now := time.Now()
+	clock := g.now
+	if clock == nil {
+		clock = time.Now
+	}
+	now := clock()
 	if !force && !g.lastSample.IsZero() && now.Sub(g.lastSample) < exportGovSampleMinInterval {
 		return g.plan
 	}
 
-	hostCPU := g.hostCPU
-	if percents, err := cpu.Percent(0, false); err == nil && len(percents) > 0 {
-		hostCPU = percents[0]
+	sampleResources := g.sampleResources
+	if sampleResources == nil {
+		sampleResources = sampleExportHostResources
 	}
-	var hostMem float64
-	var hostFree, hostTotal uint64
-	if memInfo, err := mem.VirtualMemory(); err == nil && memInfo != nil {
-		hostMem = memInfo.UsedPercent
-		hostFree = memInfo.Available
-		if hostFree == 0 {
-			hostFree = memInfo.Free
-		}
-		hostTotal = memInfo.Total
-	}
+	sample := sampleResources(g.hostCPU)
+	hostCPU, hostMem := sample.cpuPercent, sample.memoryPercent
+	hostFree, hostTotal := sample.freeBytes, sample.totalBytes
 	g.hostCPU = hostCPU
 	g.hostMem = hostMem
 	g.hostFree = hostFree
@@ -387,8 +387,10 @@ func (g *exportResourceGovernor) refresh(force bool) exportResourcePlan {
 		rBytes = exportGovMax64(int64(16)<<20, rBytes*3/4)
 	}
 
+	// Replay can change even when workers and scan budgets are at their floors.
 	changed := nextPrep != curPrep || nextComp != curComp ||
-		nextBatchSize != curBatchSize || nextBatchBytes != curBatchBytes
+		nextBatchSize != curBatchSize || nextBatchBytes != curBatchBytes ||
+		rec != int(atomic.LoadInt32(&g.replayRecords)) || rBytes != atomic.LoadInt64(&g.replayBytes)
 	if changed || force {
 		atomic.StoreInt32(&g.prepareWorkers, int32(nextPrep))
 		atomic.StoreInt32(&g.compressionWorkers, int32(nextComp))

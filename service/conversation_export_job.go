@@ -908,14 +908,17 @@ func executeExportJob(ctx context.Context, job *model.ConversationExportJob) err
 	}
 
 	var deletedInvalid int64
-	// Skip invalid-record DELETE under partitioning; invalid rows are dropped
-	// with their partition (they never block the drop, see
-	// DropExportedConversationLogPartitions).
+	// Reclaim only already-exported invalid records. Rejected/unexported source
+	// records are not backed up merely because another export succeeded. Under
+	// partitioning they also pin their partition until explicitly removed.
 	if job.DeleteAfterExport && strings.TrimSpace(job.Trigger) == "auto" && !model.ConversationLogPartitioningActive() {
 		updateJobProgress(job.JobId, map[string]interface{}{
 			"progress": "deleting invalid source records",
 		})
-		deleted, err := model.DeleteConversationLogsByInvalidValidationStatus(ctx, query, ConversationValidationValid, exportDeleteBatchSize())
+		cleanupQuery := query
+		exported := true
+		cleanupQuery.Exported = &exported
+		deleted, err := model.DeleteConversationLogsByInvalidValidationStatus(ctx, cleanupQuery, ConversationValidationValid, exportDeleteBatchSize())
 		if err != nil {
 			return fmt.Errorf("delete invalid conversation logs after auto export: %w", err)
 		}

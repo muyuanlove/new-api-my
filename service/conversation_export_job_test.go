@@ -740,7 +740,7 @@ func TestDeleteConversationLogsByExportBatchIDReportsProgress(t *testing.T) {
 	require.Equal(t, []int64{2, 4, 5}, updates)
 }
 
-func TestAutoExportDeleteAfterRemovesInvalidRowsInScope(t *testing.T) {
+func TestAutoExportDeleteAfterPreservesUnexportedInvalidRows(t *testing.T) {
 	setupConversationExportJobTestDB(t)
 	requestBody := `{"model":"gpt-5","messages":[{"role":"user","content":"hi"}]}`
 	responseBody := `{"choices":[{"message":{"role":"assistant","content":"hello"}}],"usage":{"total_tokens":2}}`
@@ -816,8 +816,10 @@ func TestAutoExportDeleteAfterRemovesInvalidRowsInScope(t *testing.T) {
 
 	var remaining []*model.ConversationLog
 	require.NoError(t, model.LOG_DB.Order("id asc").Find(&remaining).Error)
-	require.Len(t, remaining, 1)
-	require.Equal(t, outOfScopeInvalid.SessionId, remaining[0].SessionId)
+	require.Len(t, remaining, 2)
+	require.Equal(t, inScopeInvalid.SessionId, remaining[0].SessionId)
+	require.Zero(t, remaining[0].ExportedAt)
+	require.Equal(t, outOfScopeInvalid.SessionId, remaining[1].SessionId)
 }
 
 func TestSnapshotConversationExportQueryFreezesMaxID(t *testing.T) {
@@ -1152,9 +1154,11 @@ func setupConversationExportJobTestDB(t *testing.T) {
 	require.NoError(t, db.AutoMigrate(&model.ConversationLog{}, &model.ConversationExportJob{}, &model.ConversationS3UploadLog{}))
 	model.LOG_DB = db
 	common.SetDatabaseTypes(mainType, dialect)
+	model.InvalidateConversationLogStatsCache()
 	t.Cleanup(func() {
 		model.LOG_DB = previous
 		common.SetDatabaseTypes(mainType, logType)
+		model.InvalidateConversationLogStatsCache()
 	})
 }
 

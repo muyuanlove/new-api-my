@@ -29,10 +29,11 @@ import {
 import { afterAll, afterEach, beforeAll, expect, test, vi } from 'vitest';
 import i18next from 'i18next';
 import { initReactI18next } from 'react-i18next';
-import { Toast } from '@douyinfe/semi-ui';
+import { Modal, Toast } from '@douyinfe/semi-ui';
 import { api } from '@/lib/http-client';
 import S3AdditionalTargets from '../pages/ConversationLog/S3AdditionalTargets';
 import ConversationLog from '../pages/ConversationLog';
+import PartitionPanel from '../pages/ConversationLog/PartitionPanel';
 import {
   mergeS3FormValues,
   singleS3Target,
@@ -97,15 +98,25 @@ vi.mock('react-dom', async (importOriginal) => {
       callback?.();
     },
     unmountComponentAtNode(container) {
-      roots.get(container)?.unmount();
+      const root = roots.get(container);
+      root?.unmount();
       roots.delete(container);
+      return Boolean(root);
     },
   };
   return { ...bridge, default: bridge };
 });
 const originalAdapter = api.defaults.adapter;
 afterEach(() => {
-  act(() => Toast.destroyAll());
+  act(() => {
+    Toast.destroyAll();
+    Modal.destroyAll();
+  });
+  // jsdom lacks AnimationEvent, so React subscribes to webkitAnimationEnd.
+  // Complete the browser animation explicitly rather than waiting on a timer.
+  for (const dialog of screen.queryAllByRole('dialog')) {
+    fireEvent(dialog, new Event('webkitAnimationEnd', { bubbles: true }));
+  }
   api.defaults.adapter = originalAdapter;
 });
 
@@ -416,4 +427,217 @@ test('editing the primary target discards a late rotation status and excludes ot
   expect(
     screen.queryByText('stale-primary-directory/'),
   ).not.toBeInTheDocument();
+});
+
+// Exercise the real companion form with legacy settings that predate capacity deletion.
+function mockConversationSettings(initialSettings, capacity) {
+  let stored = initialSettings;
+  const writes = [];
+  api.defaults.adapter = async (config) => {
+    if (config.method === 'put') {
+      stored = JSON.parse(config.data);
+      writes.push(stored);
+      return response(config, { success: true, data: stored });
+    }
+    if (config.url.endsWith('/summary')) {
+      return response(config, {
+        success: true,
+        data: { settings: stored, summary: {}, capacity },
+      });
+    }
+    if (config.url === '/api/conversation_logs') {
+      return response(config, { success: true, data: { items: [], total: 0 } });
+    }
+    return response(config, { success: true, data: null });
+  };
+  return writes;
+}
+
+const capacitySwitchLabel = 'Capacity cleanup may delete unexported data';
+const capacityPausedTitle =
+  'Conversation capture paused by capacity protection';
+
+test('legacy age deletion does not enable capacity deletion, and cancelling capacity confirmation saves false', async () => {
+  const writes = mockConversationSettings({
+    retention_delete_unexported: true,
+  });
+  render(<ConversationLog />);
+  fireEvent.click(await screen.findByRole('tab', { name: /采集配置/ }));
+  const ageSwitch = screen.getByRole('switch', {
+    name: '时间清理删除未导出数据',
+  });
+  const capacitySwitch = screen.getByRole('switch', {
+    name: capacitySwitchLabel,
+  });
+  await waitFor(() => expect(ageSwitch).toBeChecked());
+  expect(capacitySwitch).not.toBeChecked();
+  fireEvent.click(capacitySwitch);
+  const dialog = await screen.findByRole('dialog');
+  expect(dialog).toHaveTextContent(
+    'including records whose backup failed in any S3 bucket',
+  );
+  expect(dialog).toHaveTextContent('Lost data cannot be recovered.');
+  expect(capacitySwitch).not.toBeChecked();
+  fireEvent.click(within(dialog).getByRole('button', { name: 'cancel' }));
+  fireEvent(dialog, new Event('webkitAnimationEnd', { bubbles: true }));
+  await waitFor(() =>
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument(),
+  );
+  fireEvent.click(screen.getByRole('button', { name: /保存会话日志设置/ }));
+  await waitFor(() => expect(writes).toHaveLength(1));
+  expect(writes[0]).toMatchObject({
+    retention_delete_unexported: true,
+    capacity_delete_unexported: false,
+  });
+});
+
+test.each([
+  [
+    'capacity_delete_unexported',
+    capacitySwitchLabel,
+    'retention_delete_unexported',
+  ],
+  [
+    'retention_delete_unexported',
+    '时间清理删除未导出数据',
+    'capacity_delete_unexported',
+  ],
+])(
+  'confirming %s persists only that switch and disabling needs no confirmation',
+  async (field, label, otherField) => {
+    const writes = mockConversationSettings({ capture_enabled: false });
+    render(<ConversationLog />);
+    fireEvent.click(await screen.findByRole('tab', { name: /采集配置/ }));
+    await waitFor(() =>
+      expect(
+        screen.getByRole('switch', { name: '启用会话日志采集' }),
+      ).not.toBeChecked(),
+    );
+    const toggle = screen.getByRole('switch', { name: label });
+    expect(toggle).not.toBeChecked();
+    fireEvent.click(toggle);
+    const dialog = await screen.findByRole('dialog');
+    expect(dialog).toHaveTextContent(/permanently deletes/);
+    expect(toggle).not.toBeChecked();
+    fireEvent.click(within(dialog).getByRole('button', { name: 'confirm' }));
+    await waitFor(() => expect(toggle).toBeChecked());
+    fireEvent(dialog, new Event('webkitAnimationEnd', { bubbles: true }));
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument(),
+    );
+    fireEvent.click(screen.getByRole('button', { name: /保存会话日志设置/ }));
+    await waitFor(() => expect(writes).toHaveLength(1));
+    expect(writes[0]).toMatchObject({ [field]: true, [otherField]: false });
+    await waitFor(() =>
+      expect(
+        screen.getByRole('button', { name: /保存会话日志设置/ }),
+      ).not.toBeDisabled(),
+    );
+    fireEvent.click(toggle);
+    expect(toggle).not.toBeChecked();
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /保存会话日志设置/ }));
+    await waitFor(() => expect(writes).toHaveLength(2));
+    expect(writes[1]).toMatchObject({ [field]: false, [otherField]: false });
+  },
+);
+
+test('full capacity warns about soft admission limits and clears after safe cleanup and refresh', async () => {
+  const capacity = {
+    max_bytes: 1024,
+    storage_bytes: 2048,
+    available: true,
+    capture_paused: true,
+  };
+  mockConversationSettings({}, capacity);
+  render(<ConversationLog />);
+  expect(await screen.findByText(capacityPausedTitle)).toBeInTheDocument();
+  expect(screen.getByText(/Storage 2.0 KB \/ 1.0 KB/)).toHaveTextContent(
+    'accepted in-flight writes can exceed this soft watermark',
+  );
+  capacity.storage_bytes = 512;
+  capacity.capture_paused = false;
+  fireEvent.click(screen.getByRole('button', { name: /刷新$/ }));
+  await waitFor(() =>
+    expect(screen.queryByText(capacityPausedTitle)).not.toBeInTheDocument(),
+  );
+});
+
+test('unavailable capacity statistics warn that admission is paused without presenting a zero usage reading', async () => {
+  mockConversationSettings(
+    {},
+    {
+      max_bytes: 1024,
+      storage_bytes: 0,
+      available: false,
+      capture_paused: true,
+    },
+  );
+  render(<ConversationLog />);
+  expect(await screen.findByText(capacityPausedTitle)).toBeInTheDocument();
+  expect(
+    screen.getByText(/Capacity statistics are unavailable/),
+  ).toHaveTextContent('until statistics recover');
+  expect(screen.queryByText(/Storage 0 B/)).not.toBeInTheDocument();
+});
+
+test.each([
+  ['absent', undefined],
+  [
+    'disabled',
+    {
+      max_bytes: 0,
+      storage_bytes: 2048,
+      available: false,
+      capture_paused: true,
+    },
+  ],
+  [
+    'below the limit',
+    {
+      max_bytes: 4096,
+      storage_bytes: 2048,
+      available: true,
+      capture_paused: false,
+    },
+  ],
+])(
+  'capacity that is %s does not show a pause warning',
+  async (_label, capacity) => {
+    mockConversationSettings({ capture_enabled: false }, capacity);
+    render(<ConversationLog />);
+    fireEvent.click(await screen.findByRole('tab', { name: /采集配置/ }));
+    await waitFor(() =>
+      expect(
+        screen.getByRole('switch', { name: '启用会话日志采集' }),
+      ).not.toBeChecked(),
+    );
+    expect(screen.queryByText(capacityPausedTitle)).not.toBeInTheDocument();
+  },
+);
+
+test('an expired partition blocked by unexported invalid rows is not shown as about to be reclaimed', async () => {
+  api.defaults.adapter = async (config) =>
+    response(config, {
+      success: true,
+      data: {
+        partitioning_enabled: true,
+        now: 30000,
+        partitions: [
+          {
+            name: 'conversation_logs_p1000',
+            start_ts: 1000,
+            end_ts: 4600,
+            reclaim_at: 19000,
+            total: 1,
+            invalid: 1,
+            valid_pending: 0,
+            droppable: false,
+          },
+        ],
+      },
+    });
+  render(<PartitionPanel />);
+  expect((await screen.findAllByText('保留中')).length).toBeGreaterThan(0);
+  expect(screen.queryByText('即将回收')).not.toBeInTheDocument();
 });

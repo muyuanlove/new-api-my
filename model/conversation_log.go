@@ -118,6 +118,84 @@ var (
 	conversationLogLastInvalidate  atomic.Int64
 )
 
+// Capacity admission never reads Redis or waits for SQL. Keep this snapshot
+// separate from UI caches: normal insert invalidation must not pause every
+// incoming request. Explicit cleanup invalidation rejects in-flight old reads.
+var conversationLogCapacityCache conversationLogCapacitySnapshotCache
+
+const conversationLogCapacityQueryTimeout = 2 * time.Second
+
+type conversationLogCapacitySnapshotCache struct {
+	mu           sync.Mutex
+	generation   uint64
+	storageBytes int64
+	sampledAt    time.Time
+	retryAfter   time.Time
+	refreshDone  chan struct{}
+}
+
+func (cache *conversationLogCapacitySnapshotCache) invalidate() {
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	cache.generation++
+	cache.sampledAt = time.Time{}
+	cache.retryAfter = time.Time{}
+}
+
+func (cache *conversationLogCapacitySnapshotCache) snapshot(now time.Time, ttl time.Duration, load func(context.Context) (int64, error)) (int64, bool) {
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	if !cache.sampledAt.IsZero() && now.Before(cache.sampledAt.Add(ttl)) {
+		return cache.storageBytes, true
+	}
+	if cache.refreshDone == nil && !now.Before(cache.retryAfter) {
+		generation := cache.generation
+		done := make(chan struct{})
+		cache.refreshDone = done
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), conversationLogCapacityQueryTimeout)
+			defer cancel()
+			storageBytes, err := load(ctx)
+			if ctx.Err() != nil {
+				err = ctx.Err()
+			}
+			cache.mu.Lock()
+			defer cache.mu.Unlock()
+			if generation == cache.generation {
+				if err == nil {
+					cache.storageBytes = storageBytes
+					// Age from query start, not completion: a slow query must
+					// not extend the configured soft-watermark freshness.
+					cache.sampledAt = now
+				} else {
+					cache.sampledAt = time.Time{}
+					// Failed statistics stay closed; bound retries under load.
+					cache.retryAfter = time.Now().Add(time.Second)
+				}
+			}
+			cache.refreshDone = nil
+			close(done)
+		}()
+	}
+	return cache.storageBytes, false
+}
+
+// GetConversationLogCapacitySnapshot returns only a fresh local capacity
+// observation. Missing/stale/error observations return available=false and
+// schedule at most one bounded background query; callers must fail closed.
+func GetConversationLogCapacitySnapshot() (storageBytes int64, available bool) {
+	db := LOG_DB // Capture the store before launching the asynchronous reader.
+	if db == nil {
+		return 0, false
+	}
+	return conversationLogCapacityCache.snapshot(time.Now(), conversationLogStatsCacheTTL(), func(ctx context.Context) (int64, error) {
+		var bytes int64
+		err := db.WithContext(ctx).Model(&ConversationLog{}).
+			Select("COALESCE(SUM(storage_bytes), 0)").Scan(&bytes).Error
+		return bytes, err
+	})
+}
+
 type conversationLogSummaryCodec struct{}
 
 func (conversationLogSummaryCodec) Encode(v ConversationLogSummary) (string, error) {
@@ -247,6 +325,7 @@ func conversationLogQueryCacheKey(prefix string, query ConversationLogQuery, ext
 }
 
 func InvalidateConversationLogStatsCache() {
+	conversationLogCapacityCache.invalidate()
 	conversationLogLastInvalidate.Store(time.Now().Unix())
 	for name, purge := range map[string]func() error{
 		"summary":  getConversationLogSummaryCache().Purge,
@@ -928,7 +1007,9 @@ func DeleteConversationLogsOlderThan(ctx context.Context, cutoffTimestamp int64,
 	return DeleteConversationLogsByQuery(ctx, ConversationLogQuery{EndTime: cutoffTimestamp}, batchSize)
 }
 
-func TrimConversationLogsByStorageLimit(ctx context.Context, maxBytes int64, batchSize int) (int64, error) {
+// TrimConversationLogsByStorageLimit removes exported logs first. Unexported
+// records, regardless of validation status, are protected unless explicitly allowed.
+func TrimConversationLogsByStorageLimit(ctx context.Context, maxBytes int64, batchSize int, allowDeleteUnexported bool) (int64, error) {
 	if maxBytes <= 0 {
 		return 0, nil
 	}
@@ -939,8 +1020,16 @@ func TrimConversationLogsByStorageLimit(ctx context.Context, maxBytes int64, bat
 	if summary.StorageBytes <= maxBytes {
 		return 0, nil
 	}
+	if batchSize <= 0 {
+		batchSize = 500
+	}
 	needFree := summary.StorageBytes - maxBytes
 	var deleted int64
+	defer func() {
+		if deleted > 0 {
+			InvalidateConversationLogStatsCache()
+		}
+	}()
 
 	deleteBatch := func(exportedOnly bool) error {
 		for needFree > 0 {
@@ -968,13 +1057,24 @@ func TrimConversationLogsByStorageLimit(ctx context.Context, maxBytes int64, bat
 			var freed int64
 			for _, log := range logs {
 				ids = append(ids, log.Id)
-				freed += log.StorageBytes
+				freed += max(log.StorageBytes, 0)
+				if freed >= needFree {
+					break
+				}
 			}
-			rows, err := DeleteConversationLogsByIDs(ids)
-			if err != nil {
-				return err
+			deleteDB := conversationLogDBWithContext(ctx).Where("id IN ?", ids)
+			if exportedOnly {
+				// Recheck at deletion in case export metadata changed after selection.
+				deleteDB = deleteDB.Where("exported_at > ?", 0)
 			}
-			deleted += rows
+			result := deleteDB.Delete(&ConversationLog{})
+			deleted += result.RowsAffected
+			if result.Error != nil {
+				return result.Error
+			}
+			if result.RowsAffected == 0 {
+				return nil
+			}
 			if freed > 0 {
 				needFree -= freed
 			}
@@ -985,13 +1085,10 @@ func TrimConversationLogsByStorageLimit(ctx context.Context, maxBytes int64, bat
 	if err := deleteBatch(true); err != nil {
 		return deleted, err
 	}
-	if needFree > 0 {
+	if needFree > 0 && allowDeleteUnexported {
 		if err := deleteBatch(false); err != nil {
 			return deleted, err
 		}
-	}
-	if deleted > 0 {
-		InvalidateConversationLogStatsCache()
 	}
 	return deleted, nil
 }

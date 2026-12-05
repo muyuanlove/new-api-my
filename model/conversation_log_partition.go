@@ -2,6 +2,7 @@ package model
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"sort"
 	"strconv"
@@ -210,15 +211,65 @@ func CreateConversationLogFuturePartitions(nowTs int64, aheadHours int) (int, er
 	return created, nil
 }
 
-// DropExportedConversationLogPartitions drops every partition whose entire time
-// window is older than cutoffTs AND has no records that are still pending export
-// — i.e. no rows with validation_status = validStatus AND exported_at = 0.
-// Invalid/unexportable records (which never get exported) do NOT block the drop,
-// since they are un-trainable by definition; otherwise they would pin the
-// partition on disk forever. Valid-but-not-yet-exported rows DO block the drop,
-// so not-yet-trained data is never lost (export lag just delays reclaim).
-// Returns the number of partitions dropped. PostgreSQL + partitioning only.
-func DropExportedConversationLogPartitions(ctx context.Context, cutoffTs int64, validStatus string) (int, error) {
+// dropExportedConversationLogPartition checks export completion and drops the
+// partition in one transaction. Lock the parent first to match INSERT's lock
+// order; a child-only lock can deadlock when DROP later needs the parent lock.
+// The child lock also excludes direct writes to the partition. READ COMMITTED
+// ensures the safety check sees writers that committed while locks were awaited.
+func dropExportedConversationLogPartition(ctx context.Context, name string) (bool, int64, error) {
+	if _, ok := partitionStartFromName(name); !ok {
+		return false, 0, fmt.Errorf("invalid conversation log partition name: %q", name)
+	}
+	var dropped bool
+	var size int64
+	err := conversationLogDBWithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Exec("LOCK TABLE ONLY conversation_logs IN ACCESS EXCLUSIVE MODE").Error; err != nil {
+			return err
+		}
+		// Another cleanup may have removed it while we waited for the parent.
+		var attached bool
+		if err := tx.Raw(`SELECT EXISTS (
+			SELECT 1 FROM pg_inherits
+			WHERE inhparent = 'conversation_logs'::regclass AND inhrelid = to_regclass(?)
+		)`, name).Scan(&attached).Error; err != nil {
+			return err
+		}
+		if !attached {
+			return nil
+		}
+		if err := tx.Exec(fmt.Sprintf("LOCK TABLE %q IN ACCESS EXCLUSIVE MODE", name)).Error; err != nil {
+			return err
+		}
+		var pending bool
+		if err := tx.Raw(fmt.Sprintf(
+			"SELECT EXISTS(SELECT 1 FROM %q WHERE exported_at <= 0 OR exported_at IS NULL)", name),
+		).Scan(&pending).Error; err != nil {
+			return err
+		}
+		if pending {
+			return nil
+		}
+		if err := tx.Raw("SELECT pg_total_relation_size(to_regclass(?))", name).Scan(&size).Error; err != nil {
+			return err
+		}
+		if err := tx.Exec(fmt.Sprintf("DROP TABLE %q", name)).Error; err != nil {
+			return err
+		}
+		dropped = true
+		return nil
+	}, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return false, 0, fmt.Errorf("drop partition %s: %w", name, err)
+	}
+	return dropped, size, nil
+}
+
+// DropExportedConversationLogPartitions drops partitions older than cutoffTs
+// only when every row is exported. All unexported rows (including invalid,
+// non-compliant, negative and NULL export timestamps) block automatic DROP.
+// The legacy validation-status argument is ignored; validation cannot authorize
+// deletion. Returns the number of partitions dropped. PostgreSQL only.
+func DropExportedConversationLogPartitions(ctx context.Context, cutoffTs int64, _ string) (int, error) {
 	if !conversationLogPartitioningActive() {
 		return 0, nil
 	}
@@ -228,6 +279,11 @@ func DropExportedConversationLogPartitions(ctx context.Context, cutoffTs int64, 
 	}
 	secs := conversation_log_setting.PartitionIntervalSeconds()
 	dropped := 0
+	defer func() {
+		if dropped > 0 {
+			InvalidateConversationLogStatsCache()
+		}
+	}()
 	for _, name := range names {
 		if ctx != nil {
 			if err := ctx.Err(); err != nil {
@@ -242,25 +298,14 @@ func DropExportedConversationLogPartitions(ctx context.Context, cutoffTs int64, 
 		if hourStart+secs > cutoffTs {
 			continue
 		}
-		// Safety gate: never drop a partition that still holds valid records that
-		// have not been exported yet. Invalid records do not block the drop.
-		var pending int64
-		if err := LOG_DB.Raw(
-			fmt.Sprintf("SELECT count(*) FROM %s WHERE exported_at = 0 AND validation_status = ?", name),
-			validStatus,
-		).Scan(&pending).Error; err != nil {
-			return dropped, fmt.Errorf("count pending-export in %s: %w", name, err)
+		removed, _, err := dropExportedConversationLogPartition(ctx, name)
+		if err != nil {
+			return dropped, err
 		}
-		if pending > 0 {
+		if !removed {
 			continue
 		}
-		if err := LOG_DB.Exec("DROP TABLE IF EXISTS " + name).Error; err != nil {
-			return dropped, fmt.Errorf("drop partition %s: %w", name, err)
-		}
 		dropped++
-	}
-	if dropped > 0 {
-		InvalidateConversationLogStatsCache()
 	}
 	return dropped, nil
 }
@@ -270,11 +315,11 @@ func DropExportedConversationLogPartitions(ctx context.Context, cutoffTs int64, 
 // exported partitions first (ignoring partition_retain_hours) until the table
 // is back under maxBytes or no more droppable partitions remain. This bounds
 // disk during traffic spikes that outpace the time-based retain. The same
-// safety gate applies — partitions with valid+unexported rows are skipped, so
-// un-trained data is never deleted (export lag just means the watermark may not
+// safety gate applies — partitions with any unexported rows are skipped, so
+// unexported data is never deleted (export lag just means the watermark may not
 // be reachable, which is correct: better to keep growing + alert than lose
 // data). PostgreSQL + partitioning only. Returns the number dropped.
-func DropOldestExportedPartitionsToFitStorage(ctx context.Context, maxBytes int64, validStatus string) (int, error) {
+func DropOldestExportedPartitionsToFitStorage(ctx context.Context, maxBytes int64, _ string) (int, error) {
 	if !conversationLogPartitioningActive() || maxBytes <= 0 {
 		return 0, nil
 	}
@@ -308,6 +353,11 @@ func DropOldestExportedPartitionsToFitStorage(ctx context.Context, maxBytes int6
 	sort.Slice(parts, func(i, j int) bool { return parts[i].start < parts[j].start })
 
 	dropped := 0
+	defer func() {
+		if dropped > 0 {
+			InvalidateConversationLogStatsCache()
+		}
+	}()
 	for _, p := range parts {
 		if total <= maxBytes {
 			break
@@ -317,29 +367,15 @@ func DropOldestExportedPartitionsToFitStorage(ctx context.Context, maxBytes int6
 				return dropped, err
 			}
 		}
-		// Safety gate: never drop a partition with valid+unexported rows.
-		var pending int64
-		if err := LOG_DB.Raw(
-			fmt.Sprintf("SELECT count(*) FROM %s WHERE exported_at = 0 AND validation_status = ?", p.name),
-			validStatus,
-		).Scan(&pending).Error; err != nil {
-			return dropped, fmt.Errorf("count pending-export in %s: %w", p.name, err)
-		}
-		if pending > 0 {
-			continue // protected; try the next partition
-		}
-		var sz int64
-		if err := LOG_DB.Raw(fmt.Sprintf("SELECT pg_total_relation_size('%s')", p.name)).Scan(&sz).Error; err != nil {
+		removed, sz, err := dropExportedConversationLogPartition(ctx, p.name)
+		if err != nil {
 			return dropped, err
 		}
-		if err := LOG_DB.Exec("DROP TABLE IF EXISTS " + p.name).Error; err != nil {
-			return dropped, fmt.Errorf("drop partition %s: %w", p.name, err)
+		if !removed {
+			continue
 		}
 		total -= sz
 		dropped++
-	}
-	if dropped > 0 {
-		InvalidateConversationLogStatsCache()
 	}
 	return dropped, nil
 }
@@ -349,9 +385,9 @@ func DropOldestExportedPartitionsToFitStorage(ctx context.Context, maxBytes int6
 // on-disk size of fully-exported partitions exceeds maxBytes, the oldest are
 // dropped until back under it. More aggressive than the total-size watermark
 // (which also counts un-exported data). Same safety gate — only fully-exported
-// partitions are considered, so un-trained data is never deleted. PostgreSQL +
+// partitions are considered, so unexported data is never deleted. PostgreSQL +
 // partitioning only. Returns the number dropped.
-func DropOldestExportedPartitionsToFitExportedSize(ctx context.Context, maxBytes int64, validStatus string) (int, error) {
+func DropOldestExportedPartitionsToFitExportedSize(ctx context.Context, maxBytes int64, _ string) (int, error) {
 	if !conversationLogPartitioningActive() || maxBytes <= 0 {
 		return 0, nil
 	}
@@ -371,16 +407,14 @@ func DropOldestExportedPartitionsToFitExportedSize(ctx context.Context, maxBytes
 		if !ok {
 			continue
 		}
-		// Only fully-exported partitions (no valid+unexported rows) count and
-		// are eligible to drop.
-		var pending int64
-		if err := LOG_DB.Raw(
-			fmt.Sprintf("SELECT count(*) FROM %s WHERE exported_at = 0 AND validation_status = ?", n),
-			validStatus,
+		// This is only a size estimate; the locked DROP must recheck eligibility.
+		var pending bool
+		if err := conversationLogDBWithContext(ctx).Raw(
+			fmt.Sprintf("SELECT EXISTS(SELECT 1 FROM %q WHERE exported_at <= 0 OR exported_at IS NULL)", n),
 		).Scan(&pending).Error; err != nil {
 			return 0, fmt.Errorf("count pending-export in %s: %w", n, err)
 		}
-		if pending > 0 {
+		if pending {
 			continue
 		}
 		var sz int64
@@ -396,6 +430,11 @@ func DropOldestExportedPartitionsToFitExportedSize(ctx context.Context, maxBytes
 	sort.Slice(exported, func(i, j int) bool { return exported[i].start < exported[j].start })
 
 	dropped := 0
+	defer func() {
+		if dropped > 0 {
+			InvalidateConversationLogStatsCache()
+		}
+	}()
 	for _, p := range exported {
 		if exportedTotal <= maxBytes {
 			break
@@ -405,14 +444,16 @@ func DropOldestExportedPartitionsToFitExportedSize(ctx context.Context, maxBytes
 				return dropped, err
 			}
 		}
-		if err := LOG_DB.Exec("DROP TABLE IF EXISTS " + p.name).Error; err != nil {
-			return dropped, fmt.Errorf("drop partition %s: %w", p.name, err)
+		removed, _, err := dropExportedConversationLogPartition(ctx, p.name)
+		if err != nil {
+			return dropped, err
 		}
+		// A partition that gained unexported rows no longer belongs in the
+		// fully-exported size estimate, even though it must remain on disk.
 		exportedTotal -= p.size
-		dropped++
-	}
-	if dropped > 0 {
-		InvalidateConversationLogStatsCache()
+		if removed {
+			dropped++
+		}
 	}
 	return dropped, nil
 }
@@ -425,14 +466,14 @@ type ConversationLogPartitionInfo struct {
 	StartTs       int64  `json:"start_ts"`
 	EndTs         int64  `json:"end_ts"`
 	Total         int64  `json:"total"`
-	ValidPending  int64  `json:"valid_pending"`  // valid & not yet exported (blocks DROP)
+	ValidPending  int64  `json:"valid_pending"`  // valid & not yet exported
 	ValidExported int64  `json:"valid_exported"` // valid & exported (safe in S3)
-	NonCompliant  int64  `json:"non_compliant"`  // admission-rejected (reclaimed with partition)
+	NonCompliant  int64  `json:"non_compliant"`  // admission-rejected
 	Invalid       int64  `json:"invalid"`        // structurally broken
 	StorageBytes  int64  `json:"storage_bytes"`  // logical payload sum
 	DiskBytes     int64  `json:"disk_bytes"`     // physical footprint incl. TOAST + indexes
 	IsFuture      bool   `json:"is_future"`      // window starts in the future (pre-created)
-	Droppable     bool   `json:"droppable"`      // past retention AND no valid_pending → auto-DROP eligible
+	Droppable     bool   `json:"droppable"`      // past retention AND every row exported → auto-DROP eligible
 	ReclaimAt     int64  `json:"reclaim_at"`     // earliest unix time eligible for DROP (window end + retain)
 }
 
@@ -486,6 +527,8 @@ func GetConversationLogPartitionStats() (ConversationLogPartitionOverview, error
 	// injection-safe by construction (no string inputs).
 	type bucketRow struct {
 		Bucket        int64
+		Total         int64
+		Unexported    int64
 		ValidPending  int64
 		ValidExported int64
 		NonCompliant  int64
@@ -495,10 +538,12 @@ func GetConversationLogPartitionStats() (ConversationLogPartitionOverview, error
 	var rows []bucketRow
 	aggSQL := fmt.Sprintf(`
 		SELECT (created_at/%d)*%d AS bucket,
-			SUM(CASE WHEN validation_status='valid' AND exported_at=0 THEN 1 ELSE 0 END) AS valid_pending,
+			COUNT(*) AS total,
+			SUM(CASE WHEN exported_at <= 0 OR exported_at IS NULL THEN 1 ELSE 0 END) AS unexported,
+			SUM(CASE WHEN validation_status='valid' AND (exported_at <= 0 OR exported_at IS NULL) THEN 1 ELSE 0 END) AS valid_pending,
 			SUM(CASE WHEN validation_status='valid' AND exported_at>0 THEN 1 ELSE 0 END) AS valid_exported,
 			SUM(CASE WHEN validation_status='non_compliant' THEN 1 ELSE 0 END) AS non_compliant,
-			SUM(CASE WHEN validation_status NOT IN ('valid','non_compliant') THEN 1 ELSE 0 END) AS invalid,
+			SUM(CASE WHEN validation_status NOT IN ('valid','non_compliant') OR validation_status IS NULL THEN 1 ELSE 0 END) AS invalid,
 			COALESCE(SUM(storage_bytes),0) AS bytes
 		FROM conversation_logs GROUP BY (created_at/%d)*%d`, secs, secs, secs, secs)
 	if err := LOG_DB.Raw(aggSQL).Scan(&rows).Error; err != nil {
@@ -523,7 +568,7 @@ func GetConversationLogPartitionStats() (ConversationLogPartitionOverview, error
 			Name:          s.Name,
 			StartTs:       start,
 			EndTs:         end,
-			Total:         r.ValidPending + r.ValidExported + r.NonCompliant + r.Invalid,
+			Total:         r.Total,
 			ValidPending:  r.ValidPending,
 			ValidExported: r.ValidExported,
 			NonCompliant:  r.NonCompliant,
@@ -532,12 +577,12 @@ func GetConversationLogPartitionStats() (ConversationLogPartitionOverview, error
 			DiskBytes:     s.DiskBytes,
 			IsFuture:      start > now,
 			// Mirror DropExportedConversationLogPartitions: whole window past the
-			// retention cutoff AND no valid+un-exported rows pinning it.
-			Droppable: end <= retainCutoff && r.ValidPending == 0,
+			// retention cutoff AND no unexported rows of any status pinning it.
+			Droppable: end <= retainCutoff && r.Unexported == 0,
 			// Earliest time the retention gate opens (window end + retain window).
 			// now - retainCutoff is exactly the retain duration, so this stays in
 			// lockstep with the Droppable cutoff above. Actual DROP still also
-			// requires ValidPending == 0.
+			// requires every row to be exported.
 			ReclaimAt: end + (now - retainCutoff),
 		})
 		overview.TotalDiskBytes += s.DiskBytes

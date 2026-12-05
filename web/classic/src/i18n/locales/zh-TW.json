@@ -3983,6 +3983,17 @@
     "Configure up to 7 additional targets (8 total). Upload concurrency and local cleanup are shared.": "最多設定 7 個附加儲存桶（共 8 個）。上傳並行數與本機清理策略共用。",
     "Turning off S3 upload disables all targets.": "關閉 S3 上傳總開關後，所有儲存桶均不上傳。",
     "Local files are deleted only after every enabled target succeeds. Any target failure fails the upload and keeps local files.": "只有所有已啟用儲存桶都上傳成功後才清理本機檔案；任一儲存桶失敗則整體上傳失敗，並保留本機檔案。",
-    "Add S3 target": "新增 S3 儲存桶"
+    "Add S3 target": "新增 S3 儲存桶",
+    "Capacity cleanup may delete unexported data": "容量清理可刪除未匯出資料",
+    "Enable deletion of unexported data?": "允許刪除未匯出資料？",
+    "Enable dangerous cleanup": "啟用危險清理",
+    "Off by default. Age cleanup deletes only exported rows. Enabling permanently deletes expired unexported data, including failed multi-bucket backups. This does not authorize capacity cleanup.": "預設關閉：依時間清理僅刪除已匯出記錄。開啟後會永久刪除到期但未匯出的資料，包括多桶備份失敗的資料。此開關不授權容量清理。",
+    "Off by default. Capacity cleanup deletes only exported rows. Enabling permanently deletes unexported data to free space, including records whose backup failed in any S3 bucket. Lost data cannot be recovered.": "預設關閉：容量清理僅刪除已匯出記錄。開啟後會永久刪除未匯出資料以釋放空間，包括任一 S3 桶備份失敗的記錄。遺失的資料無法復原。",
+    "Automatic partition drops always preserve every unexported row, including invalid and non-compliant records, regardless of either dangerous cleanup switch.": "自動刪除分區始終保護所有未匯出記錄（包括異常及不合規記錄），不受上述兩個危險清理開關影響。",
+    "0 disables the capacity limit. At the limit, new capture and write admission pause until cleanup frees space. Cached statistics and accepted in-flight writes can exceed this soft watermark; statistics errors pause admission.": "0 表示關閉容量限制。達到上限後，暫停新的擷取及寫入接收，直到清理釋放空間。統計快取和已接收的在途寫入可能使實際用量超出此軟水位；統計失敗時也會暫停接收。",
+    "Conversation capture paused by capacity protection": "容量保護已暫停對話擷取",
+    "Capacity statistics are unavailable. New capture and write admission are paused until statistics recover; exports and backups continue.": "無法讀取容量統計。暫停接收新的擷取和寫入，直到統計恢復；匯出及備份繼續執行。",
+    "Storage {{used}} / {{limit}}. New capture and write admission are paused; exports and backups continue. Capture resumes after cleanup reduces usage below the limit. Cached statistics and accepted in-flight writes can exceed this soft watermark.": "儲存用量 {{used}} / {{limit}}。已暫停接收新的擷取和寫入，匯出及備份繼續執行。清理使用量低於上限後恢復擷取。統計快取和已接收的在途寫入可能使實際用量超出此軟水位。",
+    "Reclassify unexported valid records that fail session admission as non-compliant. This does not mark them exported or allow automatic partition cleanup. The operation is idempotent.": "將未匯出且不滿足對話准入條件的合規記錄重新歸類為不合規。此操作不會將其標記為已匯出，也不會使其可被自動分區清理。操作冪等，可重複執行。"
   }
 }

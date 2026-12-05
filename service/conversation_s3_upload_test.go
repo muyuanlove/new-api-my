@@ -203,6 +203,10 @@ func TestConversationS3MultiTargetExportCommit(t *testing.T) {
 				updateConversationLogTestSettings(t, map[string]string{
 					"s3":                               string(oldS3),
 					"api_hijack_enforce_session_rules": fmt.Sprint(old.APIHijackEnforceSessionRules),
+					"max_storage_gb":                   fmt.Sprint(old.MaxStorageGB),
+					"retention_days":                   fmt.Sprint(old.RetentionDays),
+					"retention_delete_unexported":      fmt.Sprint(old.RetentionDeleteUnexported),
+					"capacity_delete_unexported":       fmt.Sprint(old.CapacityDeleteUnexported),
 				})
 			})
 			var mu sync.Mutex
@@ -319,6 +323,26 @@ func TestConversationS3MultiTargetExportCommit(t *testing.T) {
 				assert.Equal(t, filepath.Join(job.OutputDirectory, "manifest.json"), fresh.ManifestPath)
 				for _, shard := range shards {
 					assert.FileExists(t, shard, "startup cleanup must preserve failed S3 artifacts")
+				}
+				// Failed/cancelled multi-bucket backups remain safe through both
+				// age and capacity cleanup, even after restart. Simulated logical
+				// bytes exercise the GiB limit without large test payloads.
+				updateConversationLogTestSettings(t, map[string]string{
+					"max_storage_gb": "1", "retention_days": "1",
+					"retention_delete_unexported": "false", "capacity_delete_unexported": "false",
+				})
+				require.NoError(t, model.LOG_DB.Model(&model.ConversationLog{}).Where("id > ?", 0).Update("storage_bytes", int64(1<<30)).Error)
+				model.InvalidateConversationLogStatsCache()
+				cleanupConversationLogs(context.Background())
+				var remaining []*model.ConversationLog
+				require.NoError(t, model.LOG_DB.Find(&remaining).Error)
+				require.Len(t, remaining, 2)
+				for _, row := range remaining {
+					assert.Zero(t, row.ExportedAt)
+				}
+				assert.True(t, BuildConversationLogCapacityStatus(conversation_log_setting.GetSetting()).CapturePaused)
+				for _, shard := range shards {
+					assert.FileExists(t, shard)
 				}
 				healthy := "primary"
 				if failedBucket == healthy {

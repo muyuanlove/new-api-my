@@ -36,8 +36,8 @@ const (
 	// usage, etc.) but fail the api-hijack session admission rules (H1 effective
 	// turns >= 2, H3 >= 1 structured tool call, H4 tool pairing >= 0.5) — i.e.
 	// single-shot / template / probe traffic. Graded as "not valid", so it is
-	// never exported, never counts toward the pending-export backlog, and never
-	// blocks partition DROP — it is reclaimed together with invalid records.
+	// never exported and never counts toward the pending-export backlog. It still
+	// blocks automatic partition DROP until explicitly removed or exported.
 	ConversationValidationNonCompliant = "non_compliant"
 )
 
@@ -116,6 +116,43 @@ type ConversationLogDiskSpaceStatus struct {
 	CapturePaused       bool    `json:"capture_paused"`
 }
 
+// ConversationLogCapacityStatus reports a logical payload high watermark, not
+// physical database/disk usage. Stats are cached; concurrent requests and the
+// already-accepted asynchronous queue can temporarily exceed the watermark.
+type ConversationLogCapacityStatus struct {
+	MaxBytes      int64 `json:"max_bytes"`
+	StorageBytes  int64 `json:"storage_bytes"`
+	Available     bool  `json:"available"`
+	CapturePaused bool  `json:"capture_paused"`
+}
+
+func BuildConversationLogCapacityStatus(setting conversation_log_setting.ConversationLogSetting) ConversationLogCapacityStatus {
+	status := ConversationLogCapacityStatus{Available: true}
+	if setting.MaxStorageGB <= 0 {
+		return status
+	}
+	status.MaxBytes = int64(setting.MaxStorageGB) << 30
+	// Admission uses only a local snapshot, never synchronous SQL/Redis. An
+	// absent, stale or failed observation pauses capture while one bounded
+	// background refresh runs; normal relay traffic continues unaffected.
+	status.StorageBytes, status.Available = model.GetConversationLogCapacitySnapshot()
+	status.CapturePaused = !status.Available || status.StorageBytes >= status.MaxBytes
+	return status
+}
+
+func conversationCapturePausedByCapacity(setting conversation_log_setting.ConversationLogSetting) bool {
+	status := BuildConversationLogCapacityStatus(setting)
+	if !status.CapturePaused {
+		return false
+	}
+	now := time.Now().Unix()
+	last := conversationCaptureCapacityPauseLastLog.Load()
+	if now-last >= 60 && conversationCaptureCapacityPauseLastLog.CompareAndSwap(last, now) {
+		common.SysLog(fmt.Sprintf("conversation capture paused: storage capacity reached or statistics unavailable (available=%t, bytes=%d, limit=%d); existing unexported records are preserved by default", status.Available, status.StorageBytes, status.MaxBytes))
+	}
+	return true
+}
+
 type sessionCandidate struct {
 	Trajectory      SessionTrajectory
 	RecordIDs       []int
@@ -144,9 +181,10 @@ type sessionH4Info struct {
 }
 
 var (
-	systemReminderPattern               = regexp.MustCompile(`(?s)<system-reminder>.*?</system-reminder>`)
-	whitespacePattern                   = regexp.MustCompile(`\s+`)
-	conversationCaptureDiskPauseLastLog atomic.Int64
+	systemReminderPattern                   = regexp.MustCompile(`(?s)<system-reminder>.*?</system-reminder>`)
+	whitespacePattern                       = regexp.MustCompile(`\s+`)
+	conversationCaptureDiskPauseLastLog     atomic.Int64
+	conversationCaptureCapacityPauseLastLog atomic.Int64
 )
 
 func BuildConversationLogDiskSpaceStatus(setting conversation_log_setting.ConversationLogSetting) ConversationLogDiskSpaceStatus {
@@ -190,7 +228,7 @@ func StartConversationCapture(c *gin.Context, relayInfo *relaycommon.RelayInfo) 
 	if !setting.CaptureEnabled || !relayInfo.ChannelOtherSettings.ConversationLogEnabled || !isConversationLogRelayFormat(relayInfo.RelayFormat) {
 		return
 	}
-	if conversationCapturePausedByDisk(setting) {
+	if conversationCapturePausedByDisk(setting) || conversationCapturePausedByCapacity(setting) {
 		return
 	}
 	storage, err := common.GetBodyStorage(c)
@@ -387,10 +425,10 @@ func RecordConversationLogAfterConsume(ctx *gin.Context, relayInfo *relaycommon.
 	}
 	validation.Reasons = uniqueStrings(validation.Reasons)
 	// Three-way classification, decided once at write time:
-	//   invalid       — structurally broken (can never be exported, reclaimed with the partition)
+	//   invalid       — structurally broken (cannot be exported; retained by default)
 	//   non_compliant — structurally valid but fails the session admission rules
 	//                   (single-shot / no real tool call); not exported, not counted
-	//                   as backlog, does not block partition DROP — same fate as invalid
+	//                   as export backlog; retained like invalid until explicitly removed
 	//   valid         — structurally valid AND admitted
 	if !(validation.Exportable && len(reconstructionReasons) == 0 && !snapshot.Truncated) {
 		log.ValidationStatus = ConversationValidationInvalid
@@ -563,7 +601,14 @@ func cleanupConversationLogs(ctx context.Context) {
 	}
 	if setting.MaxStorageGB > 0 {
 		maxBytes := int64(setting.MaxStorageGB) * 1024 * 1024 * 1024
-		if deleted, err := model.TrimConversationLogsByStorageLimit(ctx, maxBytes, conversationLogCleanupBatchSize); err != nil {
+		// Reclaim below (not merely equal to) the admission watermark so a
+		// completed backup can resume capture even when usage equals the limit.
+		// A separate explicit opt-in prevents legacy age-retention settings from
+		// authorizing destruction of failed multi-destination backups by size.
+		if setting.CapacityDeleteUnexported {
+			common.SysLog("WARNING: conversation log capacity cleanup may permanently delete unexported records, including incomplete S3 backups")
+		}
+		if deleted, err := model.TrimConversationLogsByStorageLimit(ctx, maxBytes-1, conversationLogCleanupBatchSize, setting.CapacityDeleteUnexported); err != nil {
 			common.SysError("failed to trim conversation logs by storage limit: " + err.Error())
 		} else if deleted > 0 {
 			common.SysLog(fmt.Sprintf("trimmed %d conversation logs by storage limit", deleted))
