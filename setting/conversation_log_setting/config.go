@@ -1,10 +1,16 @@
 package conversation_log_setting
 
 import (
+	"fmt"
+	"net/url"
+	"path"
 	"path/filepath"
 	"runtime"
+	"slices"
+	"strconv"
 	"strings"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/shirou/gopsutil/mem"
 )
@@ -53,7 +59,7 @@ const (
 	defaultExportScanBatchBytes = int64(64) << 20 // 64 MiB
 	minExportBatchSize          = 100
 	maxExportBatchSize          = 10000
-	minExportScanBatchBytes = int64(1) << 20 // 1 MiB
+	minExportScanBatchBytes     = int64(1) << 20 // 1 MiB
 	// 4 GiB ceiling for large-body / large-RAM export hosts (UI max 4096 MB).
 	maxExportScanBatchBytes = int64(4) << 30 // 4 GiB
 
@@ -171,7 +177,26 @@ const (
 	maxStatsCacheTTLSeconds     = 3600
 )
 
+// S3TargetSetting describes an additional destination; concurrency and local
+// cleanup are global and deliberately cannot be overridden per destination.
+type S3TargetSetting struct {
+	Name               string `json:"name"`
+	Enabled            bool   `json:"enabled"`
+	Endpoint           string `json:"endpoint"`
+	Region             string `json:"region"`
+	Bucket             string `json:"bucket"`
+	AccessKey          string `json:"access_key"`
+	SecretKey          string `json:"secret_key"`
+	Prefix             string `json:"prefix"`
+	RotationEnabled    bool   `json:"rotation_enabled"`
+	RotationMaxObjects int    `json:"rotation_max_objects"`
+}
+
+const MaxAdditionalS3Targets = 7
+
 type S3Setting struct {
+	AdditionalTargets []S3TargetSetting `json:"additional_targets"`
+
 	Enabled   bool   `json:"enabled"`
 	Endpoint  string `json:"endpoint"`
 	Region    string `json:"region"`
@@ -273,14 +298,16 @@ type ConversationLogSetting struct {
 	// retain their originals so no debuggable/exportable data is lost.
 	RetainOriginalBodies bool `json:"retain_original_bodies"`
 
-	// RetentionDeleteUnexported controls whether RetentionDays time-based
-	// cleanup may delete records that have NOT been exported yet
-	// (exported_at = 0). Default false: time cleanup only removes
-	// already-exported records, so not-yet-trained data is never deleted by
-	// age (pair with auto-export so aged records get exported and become
-	// deletable). Set true for the legacy behaviour of deleting by age
-	// regardless of export status.
+	// RetentionDeleteUnexported allows age-based row cleanup to permanently
+	// delete unexported records. Default false. This does not authorize capacity
+	// cleanup or automatic partition drops.
 	RetentionDeleteUnexported bool `json:"retention_delete_unexported"`
+
+	// CapacityDeleteUnexported independently allows capacity-based row cleanup
+	// to permanently delete unexported records, including failed multi-bucket
+	// backups. Default false even when legacy age-based deletion is enabled.
+	// Automatic partition drops always preserve every unexported row.
+	CapacityDeleteUnexported bool `json:"capacity_delete_unexported"`
 
 	// AutoVacuumFullEnabled enables a periodic VACUUM FULL on the conversation
 	// log table (PostgreSQL only) to physically reclaim disk space after
@@ -379,6 +406,7 @@ var conversationLogSetting = ConversationLogSetting{
 	WriteFlushIntervalMs:         defaultWriteFlushIntervalMs,
 	CaptureMaxBytesPerRequest:    defaultCaptureMaxBytes,
 	CaptureGlobalMaxBytes:        defaultCaptureGlobalMaxBytes,
+	CapacityDeleteUnexported:     false,
 
 	AutoVacuumFullEnabled:               defaultAutoVacuumFullEnabled,
 	AutoVacuumFullMinBloatRatio:         defaultAutoVacuumFullMinBloatRatio,
@@ -503,6 +531,10 @@ func GetSetting() ConversationLogSetting {
 		setting.AutoExportChunkRecords = defaultAutoExportChunkRecords
 	}
 
+	setting.S3.AdditionalTargets = slices.Clone(setting.S3.AdditionalTargets)
+	for i := range setting.S3.AdditionalTargets {
+		setting.S3.AdditionalTargets[i].RotationMaxObjects = clampRotationMaxObjects(setting.S3.AdditionalTargets[i].RotationMaxObjects)
+	}
 	setting.S3.RotationMaxObjects = clampRotationMaxObjects(setting.S3.RotationMaxObjects)
 	setting.S3.UploadConcurrency = clampS3UploadConcurrency(setting.S3.UploadConcurrency)
 	return setting
@@ -756,4 +788,118 @@ func clampS3UploadConcurrency(value int) int {
 // controller can validate operator input before persisting the setting.
 func S3UploadConcurrencyBounds() (min, max int) {
 	return minS3UploadConcurrency, maxS3UploadConcurrency
+}
+
+// Destinations returns independent single-bucket snapshots, primary first.
+// The master switch disables all destinations, including enabled additions.
+func (s S3Setting) Destinations() []S3Setting {
+	if !s.Enabled {
+		return nil
+	}
+	primary := s
+	primary.AdditionalTargets = nil
+	result := []S3Setting{primary}
+	for _, target := range s.AdditionalTargets {
+		if !target.Enabled {
+			continue
+		}
+		result = append(result, S3Setting{
+			Enabled: true, Endpoint: target.Endpoint, Region: target.Region,
+			Bucket: target.Bucket, AccessKey: target.AccessKey, SecretKey: target.SecretKey,
+			Prefix: target.Prefix, RotationEnabled: target.RotationEnabled,
+			RotationMaxObjects: target.RotationMaxObjects,
+			UploadConcurrency:  s.UploadConcurrency, DeleteLocalAfterUpload: s.DeleteLocalAfterUpload,
+		})
+	}
+	return result
+}
+
+// ValidateS3Setting validates drafts at save time and execution snapshots before
+// any network I/O. Disabled additions may be incomplete but still count to the cap.
+func ValidateS3Setting(s S3Setting) error {
+	if len(s.AdditionalTargets) > MaxAdditionalS3Targets {
+		return fmt.Errorf("s3.additional_targets supports at most %d targets", MaxAdditionalS3Targets)
+	}
+	if s.UploadConcurrency != 0 && (s.UploadConcurrency < minS3UploadConcurrency || s.UploadConcurrency > maxS3UploadConcurrency) {
+		return fmt.Errorf("s3.upload_concurrency must be in [%d, %d]", minS3UploadConcurrency, maxS3UploadConcurrency)
+	}
+	// Validate enabled additions even while the master switch is off, without
+	// requiring an incomplete disabled primary draft.
+	primaryEnabled := s.Enabled
+	s.Enabled = true
+	destinations := s.Destinations()
+	seen := make(map[string]struct{}, len(destinations))
+	rotationBases := make(map[string][]string)
+	for i, target := range destinations {
+		if target.RotationMaxObjects != 0 && (target.RotationMaxObjects < minS3RotationMaxObjects || target.RotationMaxObjects > maxS3RotationMaxObjects) {
+			return fmt.Errorf("s3 target %d rotation_max_objects must be in [%d, %d]", i+1, minS3RotationMaxObjects, maxS3RotationMaxObjects)
+		}
+		if i == 0 && !primaryEnabled {
+			continue
+		}
+		for _, field := range []struct{ name, value string }{
+			{"endpoint", target.Endpoint}, {"region", target.Region}, {"bucket", target.Bucket},
+			{"access_key", target.AccessKey}, {"secret_key", target.SecretKey},
+		} {
+			if strings.TrimSpace(field.value) == "" {
+				return fmt.Errorf("s3 target %d %s is empty", i+1, field.name)
+			}
+		}
+		endpoint := strings.TrimSpace(target.Endpoint)
+		if !strings.Contains(endpoint, "://") {
+			endpoint = "https://" + endpoint
+		}
+		u, err := url.Parse(endpoint)
+		if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+			return fmt.Errorf("s3 target %d endpoint is invalid", i+1)
+		}
+		u.Host = strings.ToLower(u.Host)
+		if (u.Scheme == "https" && u.Port() == "443") || (u.Scheme == "http" && u.Port() == "80") {
+			u.Host = strings.TrimSuffix(u.Host, ":"+u.Port())
+		}
+		u.Path = strings.TrimRight(path.Clean("/"+u.Path), "/")
+		u.RawPath = ""
+		prefix := strings.Trim(path.Clean("/"+strings.TrimSpace(target.Prefix)), "/")
+		if target.RotationEnabled {
+			prefix = strings.Trim(path.Clean("/"+RotationBaseFromPrefix(target.Prefix)), "/")
+		}
+		scope := u.String() + "\x00" + strings.TrimSpace(target.Bucket)
+		identity := scope + "\x00" + prefix
+		if _, exists := seen[identity]; exists {
+			return fmt.Errorf("s3 target %d duplicates an enabled destination", i+1)
+		}
+		seen[identity] = struct{}{}
+		if target.RotationEnabled {
+			// A rotation base also owns base-2, base-3, ... . Two planners
+			// must not upload into the same directory and count one object
+			// twice as independent successful destinations.
+			for _, other := range rotationBases[scope] {
+				for _, pair := range [][2]string{{other, prefix}, {prefix, other}} {
+					if suffix, ok := strings.CutPrefix(pair[1], pair[0]+"-"); ok {
+						if ordinal, err := strconv.Atoi(suffix); err == nil && ordinal >= 2 {
+							return fmt.Errorf("s3 target %d overlaps an enabled rotation destination", i+1)
+						}
+					}
+				}
+			}
+			rotationBases[scope] = append(rotationBases[scope], prefix)
+		}
+	}
+	return nil
+}
+
+// UnmarshalJSON also protects config-manager/generic-option loading, rather than
+// relying exclusively on the dedicated settings controller.
+func (s *S3Setting) UnmarshalJSON(data []byte) error {
+	type plain S3Setting
+	next := plain(*s)
+	next.AdditionalTargets = slices.Clone(s.AdditionalTargets)
+	if err := common.Unmarshal(data, &next); err != nil {
+		return err
+	}
+	if err := ValidateS3Setting(S3Setting(next)); err != nil {
+		return err
+	}
+	*s = S3Setting(next)
+	return nil
 }

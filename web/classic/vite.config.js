@@ -27,8 +27,9 @@ const { vitePluginSemi } = pkg;
 // https://vitejs.dev/config/
 export default defineConfig({
   resolve: {
+    dedupe: ['react', 'react-dom'],
     alias: {
-      '@': path.resolve(__dirname, './src'),
+      '@': path.resolve(__dirname, '../src'),
     },
   },
   plugins: [
@@ -65,6 +66,7 @@ export default defineConfig({
     },
   },
   build: {
+    assetsDir: 'classic-assets',
     rollupOptions: {
       output: {
         manualChunks: {

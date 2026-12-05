@@ -9,7 +9,7 @@ import (
 )
 
 // RequireConversationLogStore guards conversation-log endpoints: when no
-// dedicated conversation-log database is configured (LOG_SQL_DSN unset), the
+// supported relational conversation-log database is configured, the
 // feature is unavailable and all its APIs return 503 so callers (and the UI)
 // can detect it. This mirrors the capture-side gate in service.recordConversationLog.
 func RequireConversationLogStore() gin.HandlerFunc {
@@ -17,7 +17,7 @@ func RequireConversationLogStore() gin.HandlerFunc {
 		if !common.ConversationLogStoreConfigured {
 			c.JSON(http.StatusServiceUnavailable, gin.H{
 				"success": false,
-				"message": "Conversation log feature is disabled: no dedicated conversation-log database is configured (set LOG_SQL_DSN).",
+				"message": "Conversation log feature is disabled: configure LOG_SQL_DSN with a dedicated SQLite, MySQL, or PostgreSQL database (ClickHouse supports usage logs only).",
 			})
 			c.Abort()
 			return

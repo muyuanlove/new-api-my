@@ -197,12 +197,9 @@ func FailOrphanedRunningJobs(ctx context.Context, errorMessage string, finishedA
 	return result.RowsAffected, result.Error
 }
 
-// ListFailedExportJobsWithArtifacts returns failed export jobs that still have an
-// on-disk output directory recorded. The local-file cleanup (cleanupLocalExportArtifacts)
-// only runs on the success path after S3 upload, so any job that failed or was
-// orphaned by a restart leaves its partial/complete shards stranded on disk. Startup
-// cleanup uses this to reclaim those directories. Successful jobs clear
-// output_directory, so a non-empty value on a failed job is always leaked garbage.
+// ListFailedExportJobsWithArtifacts returns failed jobs with recorded local
+// artifacts. Callers must preserve S3 export artifacts: a failed destination may
+// still need its copy, including after a process restart.
 func ListFailedExportJobsWithArtifacts(ctx context.Context) ([]ConversationExportJob, error) {
 	db := LOG_DB
 	if ctx != nil {

@@ -5,6 +5,16 @@ This program is free software: you can redistribute it and/or modify
 it under the terms of the GNU Affero General Public License as
 published by the Free Software Foundation, either version 3 of the
 License, or (at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+For commercial licensing, please contact support@quantumnous.com
 */
 
 import React, { useEffect, useMemo, useRef, useState } from 'react';
@@ -245,7 +255,9 @@ export default function PartitionPanel() {
             label={t('待回收')}
             value={overview.droppable}
             color='var(--semi-color-tertiary)'
-            hint={t('已过保留期且无待导出记录，将被自动 DROP 回收磁盘')}
+            hint={t(
+              'Automatic partition drops always preserve every unexported row, including invalid and non-compliant records, regardless of either dangerous cleanup switch.',
+            )}
           />
           <StatCard
             label={t('预留分区')}
@@ -355,11 +367,7 @@ function StatCard({ label, value, color, hint }) {
   );
   return (
     <Col xs={12} sm={8} md={4} className='mb-2'>
-      {hint ? (
-        <Tooltip content={hint}>{body}</Tooltip>
-      ) : (
-        body
-      )}
+      {hint ? <Tooltip content={hint}>{body}</Tooltip> : body}
     </Col>
   );
 }
@@ -408,13 +416,19 @@ function PartitionCard({ p, segments, status, current, now, t }) {
         </Text>
       </Tooltip>
     );
-  } else if (p.valid_pending > 0) {
-    // Past retention but blocked by un-exported valid records.
+  } else if (!p.droppable) {
+    // The server safety gate includes unexported rows of every validation status.
     reclaimInfo = (
-      <Tooltip content={t('已过保留期，但仍有待导出记录，导出后才会回收')}>
-        <Text style={{ color: 'var(--semi-color-warning)' }} size='small'>
-          {t('待导出后回收')}
-        </Text>
+      <Tooltip
+        content={t(
+          'Automatic partition drops always preserve every unexported row, including invalid and non-compliant records, regardless of either dangerous cleanup switch.',
+        )}
+      >
+        <span>
+          <Text style={{ color: 'var(--semi-color-warning)' }} size='small'>
+            {t('保留中')}
+          </Text>
+        </span>
       </Tooltip>
     );
   } else {
@@ -467,10 +481,7 @@ function PartitionCard({ p, segments, status, current, now, t }) {
                 {formatBytes(p.disk_bytes)}
               </Text>
               <Text type='tertiary' style={{ fontSize: 11 }}>
-                {total >= 1000
-                  ? `${(total / 1000).toFixed(1)}k`
-                  : total}
-                {' '}
+                {total >= 1000 ? `${(total / 1000).toFixed(1)}k` : total}{' '}
                 {t('条')}
               </Text>
             </div>

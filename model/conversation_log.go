@@ -118,6 +118,135 @@ var (
 	conversationLogLastInvalidate  atomic.Int64
 )
 
+// Capacity admission never reads Redis or waits for SQL. Keep this snapshot
+// separate from UI caches: normal insert invalidation must not pause every
+// incoming request. Explicit cleanup invalidation rejects in-flight old reads.
+var conversationLogCapacityCache conversationLogCapacitySnapshotCache
+
+const conversationLogCapacityQueryTimeout = 2 * time.Second
+
+type conversationLogCapacitySnapshotCache struct {
+	mu           sync.Mutex
+	generation   uint64
+	storageBytes int64
+	sampledAt    time.Time
+	retryAfter   time.Time
+	refreshDone  chan struct{}
+}
+
+func (cache *conversationLogCapacitySnapshotCache) invalidate() {
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	cache.generation++
+	cache.sampledAt = time.Time{}
+	cache.retryAfter = time.Time{}
+}
+
+func (cache *conversationLogCapacitySnapshotCache) snapshot(now time.Time, ttl time.Duration, load func(context.Context) (int64, error)) (int64, bool) {
+	bytes, available, _ := cache.snapshotOrRefresh(now, ttl, load)
+	return bytes, available
+}
+
+// Return the refresh signal under the same lock as the snapshot check, so a
+// management waiter cannot miss completion or start a duplicate SQL query.
+func (cache *conversationLogCapacitySnapshotCache) snapshotOrRefresh(now time.Time, ttl time.Duration, load func(context.Context) (int64, error)) (int64, bool, <-chan struct{}) {
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	if !cache.sampledAt.IsZero() && now.Before(cache.sampledAt.Add(ttl)) {
+		return cache.storageBytes, true, nil
+	}
+	if cache.refreshDone == nil && !now.Before(cache.retryAfter) {
+		generation := cache.generation
+		done := make(chan struct{})
+		cache.refreshDone = done
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), conversationLogCapacityQueryTimeout)
+			defer cancel()
+			storageBytes, err := load(ctx)
+			if ctx.Err() != nil {
+				err = ctx.Err()
+			}
+			cache.mu.Lock()
+			defer cache.mu.Unlock()
+			if generation == cache.generation {
+				if err == nil {
+					cache.storageBytes = storageBytes
+					// Age from query start, not completion: a slow query must
+					// not extend the configured soft-watermark freshness.
+					cache.sampledAt = now
+				} else {
+					cache.sampledAt = time.Time{}
+					// Failed statistics stay closed; bound retries under load.
+					cache.retryAfter = time.Now().Add(time.Second)
+				}
+			}
+			cache.refreshDone = nil
+			close(done)
+		}()
+	}
+	return cache.storageBytes, false, cache.refreshDone
+}
+
+// waitSnapshot is the management-only counterpart to nonblocking admission.
+func (cache *conversationLogCapacitySnapshotCache) waitSnapshot(ctx context.Context, ttl time.Duration, load func(context.Context) (int64, error)) (int64, bool) {
+	// The SQL refresh has its own deadline and is shared with admission. A
+	// disconnected management client must not cancel that shared observation.
+	ctx, cancel := context.WithTimeout(ctx, conversationLogCapacityQueryTimeout)
+	defer cancel()
+	var bytes int64
+	for {
+		if ctx.Err() != nil {
+			return bytes, false
+		}
+		storageBytes, available, done := cache.snapshotOrRefresh(time.Now(), ttl, load)
+		bytes = storageBytes
+		if ctx.Err() != nil {
+			return bytes, false
+		}
+		if available || done == nil {
+			return bytes, available
+		}
+		select {
+		case <-ctx.Done():
+			return bytes, false
+		case <-done:
+			// Recheck freshness, generation and failure backoff instead of trusting
+			// a result captured before invalidation or a slow/failed query.
+		}
+	}
+}
+
+// GetConversationLogCapacitySnapshot returns only a fresh local capacity
+// observation. Missing/stale/error observations return available=false and
+// schedule at most one bounded background query; callers must fail closed.
+func GetConversationLogCapacitySnapshot() (storageBytes int64, available bool) {
+	return getConversationLogCapacitySnapshot(context.Background(), false)
+}
+
+// WaitForConversationLogCapacitySnapshot is for management summaries only. It
+// joins the admission cache's refresh for at most two seconds (or the request
+// deadline), never reads/seeds UI caches, and stays closed on failure/timeout.
+func WaitForConversationLogCapacitySnapshot(ctx context.Context) (storageBytes int64, available bool) {
+	return getConversationLogCapacitySnapshot(ctx, true)
+}
+
+func getConversationLogCapacitySnapshot(ctx context.Context, wait bool) (int64, bool) {
+	db := LOG_DB // Capture the store before launching the asynchronous reader.
+	if db == nil {
+		return 0, false
+	}
+	load := func(ctx context.Context) (int64, error) {
+		var bytes int64
+		err := db.WithContext(ctx).Model(&ConversationLog{}).
+			Select("COALESCE(SUM(storage_bytes), 0)").Scan(&bytes).Error
+		return bytes, err
+	}
+	if wait {
+		return conversationLogCapacityCache.waitSnapshot(ctx, conversationLogStatsCacheTTL(), load)
+	}
+	return conversationLogCapacityCache.snapshot(time.Now(), conversationLogStatsCacheTTL(), load)
+}
+
 type conversationLogSummaryCodec struct{}
 
 func (conversationLogSummaryCodec) Encode(v ConversationLogSummary) (string, error) {
@@ -247,6 +376,7 @@ func conversationLogQueryCacheKey(prefix string, query ConversationLogQuery, ext
 }
 
 func InvalidateConversationLogStatsCache() {
+	conversationLogCapacityCache.invalidate()
 	conversationLogLastInvalidate.Store(time.Now().Unix())
 	for name, purge := range map[string]func() error{
 		"summary":  getConversationLogSummaryCache().Purge,
@@ -928,7 +1058,9 @@ func DeleteConversationLogsOlderThan(ctx context.Context, cutoffTimestamp int64,
 	return DeleteConversationLogsByQuery(ctx, ConversationLogQuery{EndTime: cutoffTimestamp}, batchSize)
 }
 
-func TrimConversationLogsByStorageLimit(ctx context.Context, maxBytes int64, batchSize int) (int64, error) {
+// TrimConversationLogsByStorageLimit removes exported logs first. Unexported
+// records, regardless of validation status, are protected unless explicitly allowed.
+func TrimConversationLogsByStorageLimit(ctx context.Context, maxBytes int64, batchSize int, allowDeleteUnexported bool) (int64, error) {
 	if maxBytes <= 0 {
 		return 0, nil
 	}
@@ -939,8 +1071,16 @@ func TrimConversationLogsByStorageLimit(ctx context.Context, maxBytes int64, bat
 	if summary.StorageBytes <= maxBytes {
 		return 0, nil
 	}
+	if batchSize <= 0 {
+		batchSize = 500
+	}
 	needFree := summary.StorageBytes - maxBytes
 	var deleted int64
+	defer func() {
+		if deleted > 0 {
+			InvalidateConversationLogStatsCache()
+		}
+	}()
 
 	deleteBatch := func(exportedOnly bool) error {
 		for needFree > 0 {
@@ -968,13 +1108,24 @@ func TrimConversationLogsByStorageLimit(ctx context.Context, maxBytes int64, bat
 			var freed int64
 			for _, log := range logs {
 				ids = append(ids, log.Id)
-				freed += log.StorageBytes
+				freed += max(log.StorageBytes, 0)
+				if freed >= needFree {
+					break
+				}
 			}
-			rows, err := DeleteConversationLogsByIDs(ids)
-			if err != nil {
-				return err
+			deleteDB := conversationLogDBWithContext(ctx).Where("id IN ?", ids)
+			if exportedOnly {
+				// Recheck at deletion in case export metadata changed after selection.
+				deleteDB = deleteDB.Where("exported_at > ?", 0)
 			}
-			deleted += rows
+			result := deleteDB.Delete(&ConversationLog{})
+			deleted += result.RowsAffected
+			if result.Error != nil {
+				return result.Error
+			}
+			if result.RowsAffected == 0 {
+				return nil
+			}
 			if freed > 0 {
 				needFree -= freed
 			}
@@ -985,13 +1136,10 @@ func TrimConversationLogsByStorageLimit(ctx context.Context, maxBytes int64, bat
 	if err := deleteBatch(true); err != nil {
 		return deleted, err
 	}
-	if needFree > 0 {
+	if needFree > 0 && allowDeleteUnexported {
 		if err := deleteBatch(false); err != nil {
 			return deleted, err
 		}
-	}
-	if deleted > 0 {
-		InvalidateConversationLogStatsCache()
 	}
 	return deleted, nil
 }
@@ -1001,7 +1149,7 @@ func TrimConversationLogsByStorageLimit(ctx context.Context, maxBytes int64, bat
 // It is used to decide whether a VACUUM FULL is worth its exclusive lock.
 // Returns (ratio, liveBytesEstimate, ok). ok is false on non-PG or query error.
 func conversationLogTableBloatRatio() (float64, bool) {
-	if !common.UsingPostgreSQL && common.LogSqlType != common.DatabaseTypePostgreSQL {
+	if !common.UsingLogDatabase(common.DatabaseTypePostgreSQL) {
 		return 0, false
 	}
 	type bloatRow struct {
@@ -1047,7 +1195,7 @@ func conversationLogTableBloatRatio() (float64, bool) {
 // high-volume deployments must use partition + DROP PARTITION instead. No-op on
 // SQLite/MySQL. Returns (ran, error).
 func VacuumFullConversationLogsIfBloated(minBloatRatio float64, maxTableBytes int64) (bool, error) {
-	if !common.UsingPostgreSQL && common.LogSqlType != common.DatabaseTypePostgreSQL {
+	if !common.UsingLogDatabase(common.DatabaseTypePostgreSQL) {
 		return false, nil
 	}
 	ratio, ok := conversationLogTableBloatRatio()

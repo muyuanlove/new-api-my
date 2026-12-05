@@ -54,7 +54,6 @@ import SetupCheck from './components/layout/SetupCheck';
 const Home = lazy(() => import('./pages/Home'));
 const Dashboard = lazy(() => import('./pages/Dashboard'));
 const About = lazy(() => import('./pages/About'));
-const ModelStatus = lazy(() => import('./pages/ModelStatus'));
 const UserAgreement = lazy(() => import('./pages/UserAgreement'));
 const PrivacyPolicy = lazy(() => import('./pages/PrivacyPolicy'));
 
@@ -67,8 +66,8 @@ function App() {
   const location = useLocation();
   const [statusState] = useContext(StatusContext);
 
-  // 获取模型广场 / 模型状态权限配置
-  const { pricingRequireAuth, modelStatusRequireAuth } = useMemo(() => {
+  // 获取模型广场权限配置
+  const { pricingRequireAuth } = useMemo(() => {
     const headerNavModulesConfig = statusState?.status?.HeaderNavModules;
     if (headerNavModulesConfig) {
       try {
@@ -77,25 +76,18 @@ function App() {
           typeof modules.pricing === 'object'
             ? modules.pricing?.requireAuth === true
             : false;
-        const modelStatusAuth =
-          typeof modules.modelStatus === 'object'
-            ? modules.modelStatus?.requireAuth === true
-            : false;
         return {
           pricingRequireAuth: pricingAuth,
-          modelStatusRequireAuth: modelStatusAuth,
         };
       } catch (error) {
         console.error('解析顶栏模块配置失败:', error);
         return {
           pricingRequireAuth: false,
-          modelStatusRequireAuth: false,
         };
       }
     }
     return {
       pricingRequireAuth: false,
-      modelStatusRequireAuth: false,
     };
   }, [statusState?.status?.HeaderNavModules]);
 
@@ -350,25 +342,6 @@ function App() {
             ) : (
               <Suspense fallback={<Loading></Loading>} key={location.pathname}>
                 <Pricing />
-              </Suspense>
-            )
-          }
-        />
-        <Route
-          path='/model-status'
-          element={
-            modelStatusRequireAuth ? (
-              <PrivateRoute>
-                <Suspense
-                  fallback={<Loading></Loading>}
-                  key={location.pathname}
-                >
-                  <ModelStatus />
-                </Suspense>
-              </PrivateRoute>
-            ) : (
-              <Suspense fallback={<Loading></Loading>} key={location.pathname}>
-                <ModelStatus />
               </Suspense>
             )
           }

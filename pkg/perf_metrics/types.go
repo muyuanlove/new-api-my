@@ -22,6 +22,16 @@ type QueryParams struct {
 	Model string
 	Group string
 	Hours int
+	// AllowedGroups restricts both the per-group results and the model summary;
+	// nil allows every group.
+	AllowedGroups []string
+}
+
+// Summary is the request-weighted aggregate over every bucket in the window.
+type Summary struct {
+	AvgLatencyMs int64   `json:"avg_latency_ms"`
+	SuccessRate  float64 `json:"success_rate"`
+	AvgTps       float64 `json:"avg_tps"`
 }
 
 type BucketPoint struct {
@@ -44,61 +54,35 @@ type GroupResult struct {
 type QueryResult struct {
 	ModelName    string        `json:"model_name"`
 	SeriesSchema string        `json:"series_schema"`
+	Summary      *Summary      `json:"summary"`
+	Series       []BucketPoint `json:"series"`
+	WindowStart  int64         `json:"window_start"`
+	WindowEnd    int64         `json:"window_end"`
 	Groups       []GroupResult `json:"groups"`
 }
 
+type SuccessRatePoint struct {
+	Ts          int64   `json:"ts"`
+	SuccessRate float64 `json:"success_rate"`
+}
+
 type ModelSummary struct {
-	ModelName    string  `json:"model_name"`
-	AvgLatencyMs int64   `json:"avg_latency_ms"`
-	SuccessRate  float64 `json:"success_rate"`
-	AvgTps       float64 `json:"avg_tps"`
-	RequestCount int64   `json:"-"`
+	ModelName           string             `json:"model_name"`
+	AvgLatencyMs        int64              `json:"avg_latency_ms"`
+	SuccessRate         float64            `json:"success_rate"`
+	AvgTps              float64            `json:"avg_tps"`
+	RecentSuccessSeries []SuccessRatePoint `json:"recent_success_series,omitempty"`
+	RequestCount        int64              `json:"-"`
 }
 
 type SummaryAllResult struct {
-	Models []ModelSummary `json:"models"`
-}
-
-// Status colors aligned with new_api_tools model status monitor.
-const (
-	StatusGreen  = "green"
-	StatusYellow = "yellow"
-	StatusRed    = "red"
-	StatusEmpty  = "empty"
-)
-
-// StatusSlot is one time-bucket cell on the model status board.
-type StatusSlot struct {
-	Slot          int     `json:"slot"`
-	StartTime     int64   `json:"start_time"`
-	EndTime       int64   `json:"end_time"`
-	TotalRequests int64   `json:"total_requests"`
-	SuccessCount  int64   `json:"success_count"`
-	SuccessRate   float64 `json:"success_rate"`
-	Status        string  `json:"status"` // green | yellow | red | empty
-}
-
-// ModelStatusItem is one model row on the public model status board.
-type ModelStatusItem struct {
-	ModelName     string       `json:"model_name"`
-	DisplayName   string       `json:"display_name"`
-	TimeWindow    string       `json:"time_window"`
-	TotalRequests int64        `json:"total_requests"`
-	SuccessCount  int64        `json:"success_count"`
-	SuccessRate   float64      `json:"success_rate"`
-	AvgLatencyMs  int64        `json:"avg_latency_ms"`
-	AvgTtftMs     int64        `json:"avg_ttft_ms"` // average time-to-first-token (stream only)
-	AvgTps        float64      `json:"avg_tps"`
-	CurrentStatus string       `json:"current_status"`
-	SlotData      []StatusSlot `json:"slot_data"`
-}
-
-// StatusBoardResult is the response payload for GET /api/model-status.
-type StatusBoardResult struct {
-	TimeWindow string            `json:"time_window"`
-	Hours      int               `json:"hours"`
-	BucketSec  int64             `json:"bucket_seconds"`
-	Models     []ModelStatusItem `json:"models"`
+	Summary     *Summary       `json:"summary"`
+	WindowStart int64          `json:"window_start"`
+	WindowEnd   int64          `json:"window_end"`
+	Models      []ModelSummary `json:"models"`
+	// RecentSuccessSeries contains up to 24 nonempty hours from the last 7 days,
+	// including requested models with no traffic in the summary window.
+	RecentSuccessSeries map[string][]SuccessRatePoint `json:"recent_success_series,omitempty"`
 }
 
 type bucketKey struct {

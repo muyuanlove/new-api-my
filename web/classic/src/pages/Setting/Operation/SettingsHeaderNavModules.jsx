@@ -46,10 +46,6 @@ export default function SettingsHeaderNavModules(props) {
       enabled: true,
       requireAuth: false, // 默认不需要登录鉴权
     },
-    modelStatus: {
-      enabled: true,
-      requireAuth: false,
-    },
     docs: true,
     about: true,
   });
@@ -58,7 +54,7 @@ export default function SettingsHeaderNavModules(props) {
   function handleHeaderNavModuleChange(moduleKey) {
     return (checked) => {
       const newModules = { ...headerNavModules };
-      if (moduleKey === 'pricing' || moduleKey === 'modelStatus') {
+      if (moduleKey === 'pricing') {
         // 对象型模块：只更新 enabled
         const prev = newModules[moduleKey];
         newModules[moduleKey] = {
@@ -82,27 +78,12 @@ export default function SettingsHeaderNavModules(props) {
     setHeaderNavModules(newModules);
   }
 
-  // 处理模型状态权限控制变更
-  function handleModelStatusAuthChange(checked) {
-    const newModules = { ...headerNavModules };
-    const prev = newModules.modelStatus;
-    newModules.modelStatus = {
-      ...(typeof prev === 'object' ? prev : { enabled: true }),
-      requireAuth: checked,
-    };
-    setHeaderNavModules(newModules);
-  }
-
   // 重置顶栏模块为默认配置
   function resetHeaderNavModules() {
     const defaultModules = {
       home: true,
       console: true,
       pricing: {
-        enabled: true,
-        requireAuth: false,
-      },
-      modelStatus: {
         enabled: true,
         requireAuth: false,
       },
@@ -161,19 +142,6 @@ export default function SettingsHeaderNavModules(props) {
             requireAuth: false, // 默认不需要登录鉴权
           };
         }
-        if (typeof modules.modelStatus === 'boolean') {
-          modules.modelStatus = {
-            enabled: modules.modelStatus,
-            requireAuth: false,
-          };
-        }
-        // 旧配置没有 modelStatus 时默认开启
-        if (modules.modelStatus === undefined) {
-          modules.modelStatus = {
-            enabled: true,
-            requireAuth: false,
-          };
-        }
 
         setHeaderNavModules(modules);
       } catch (error) {
@@ -182,10 +150,6 @@ export default function SettingsHeaderNavModules(props) {
           home: true,
           console: true,
           pricing: {
-            enabled: true,
-            requireAuth: false,
-          },
-          modelStatus: {
             enabled: true,
             requireAuth: false,
           },
@@ -216,12 +180,6 @@ export default function SettingsHeaderNavModules(props) {
       hasSubConfig: true, // 标识该模块有子配置
     },
     {
-      key: 'modelStatus',
-      title: t('模型状态'),
-      description: t('模型可用性与成功率看板'),
-      hasSubConfig: true,
-    },
-    {
       key: 'docs',
       title: t('文档'),
       description: t('系统文档和帮助信息'),
@@ -233,12 +191,14 @@ export default function SettingsHeaderNavModules(props) {
     },
   ];
 
-  const isObjectModule = (key) => key === 'pricing' || key === 'modelStatus';
+  const isObjectModule = (key) => key === 'pricing';
 
   const isModuleEnabled = (key) => {
     const value = headerNavModules[key];
     if (isObjectModule(key)) {
-      return typeof value === 'object' ? value?.enabled !== false : value !== false;
+      return typeof value === 'object'
+        ? value?.enabled !== false
+        : value !== false;
     }
     return value === true;
   };
@@ -341,9 +301,7 @@ export default function SettingsHeaderNavModules(props) {
                             display: 'block',
                           }}
                         >
-                          {module.key === 'pricing'
-                            ? t('开启后未登录用户无法访问模型广场')
-                            : t('开启后未登录用户无法访问模型状态')}
+                          {t('开启后未登录用户无法访问模型广场')}
                         </Text>
                       </div>
                       <div style={{ marginLeft: '16px' }}>
@@ -351,11 +309,7 @@ export default function SettingsHeaderNavModules(props) {
                           checked={
                             headerNavModules[module.key]?.requireAuth || false
                           }
-                          onChange={
-                            module.key === 'pricing'
-                              ? handlePricingAuthChange
-                              : handleModelStatusAuthChange
-                          }
+                          onChange={handlePricingAuthChange}
                           size='default'
                         />
                       </div>

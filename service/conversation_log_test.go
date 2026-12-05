@@ -1,21 +1,27 @@
 package service
 
 import (
+	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/conversation_log_setting"
-	"github.com/QuantumNous/new-api/types"
 
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -864,4 +870,289 @@ func sessionCandidateForMessages(messages []SessionMessage) sessionCandidate {
 		Signature:  sessionSignature(trajectory),
 		Messages:   messageSignatureList(messages),
 	}
+}
+
+// The upstream merge moved protocol DTOs into relaykit and replaced loose usage
+// metadata maps with LogOther. Exercise the real capture-to-database boundary.
+func TestRecordConversationLogPreservesRelaykitPayloadAndScopedUsage(t *testing.T) {
+	setupConversationExportJobTestDB(t)
+	restoreConversationLogTestSettings(t)
+	previousConfigured := common.ConversationLogStoreConfigured
+	common.ConversationLogStoreConfigured = true
+	t.Cleanup(func() { common.ConversationLogStoreConfigured = previousConfigured })
+	updateConversationLogTestSettings(t, map[string]string{
+		"capture_enabled": "true", "async_write_enabled": "false",
+	})
+
+	const requestBody = `{"model":"gpt-5","input":"hello"}`
+	const responseBody = `{"id":"resp-test","object":"response","model":"gpt-5","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hi"}]}],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}`
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(requestBody))
+	c.Request.Header.Set("Content-Type", "application/json")
+	c.Request.Header.Set("X-Session-Id", "merge-session")
+	c.Set(common.RequestIdKey, "merge-request")
+	info := &relaycommon.RelayInfo{
+		UserId: 7, TokenId: 9, RelayFormat: types.RelayFormatOpenAIResponses,
+		RequestURLPath: "/v1/responses", UsingGroup: "default",
+		ChannelMeta: &relaycommon.ChannelMeta{
+			ChannelId: 3, UpstreamModelName: "gpt-5",
+			ChannelOtherSettings: dto.ChannelOtherSettings{ConversationLogEnabled: true},
+		},
+	}
+	waitConversationLogCapacityStatus(t)
+	StartConversationCapture(c, info)
+	require.NotNil(t, info.ConversationCapture)
+	t.Cleanup(func() { ReleaseConversationCapture(c); common.CleanupBodyStorage(c) })
+	relaycommon.SetConversationUpstreamRequest(info, []byte(requestBody))
+	info.ConversationCapture.AppendUpstreamResponseBody([]byte(responseBody))
+	other := model.NewLogOther()
+	other.SetPublic("billing_mode", "tiered_expr")
+	other.SetAdmin("channel_id", 3)
+	other.SetRoot("source", "merge-test")
+	RecordConversationLogAfterConsume(c, info, textQuotaSummary{PromptTokens: 1, CompletionTokens: 1, TotalTokens: 2},
+		&dto.Usage{PromptTokens: 1, CompletionTokens: 1, TotalTokens: 2}, "gpt-5", other)
+
+	var rows []model.ConversationLog
+	require.NoError(t, model.LOG_DB.Find(&rows).Error)
+	require.Len(t, rows, 1)
+	assert.Equal(t, "merge-session", rows[0].SessionId)
+	assert.Equal(t, "merge-request", rows[0].RequestId)
+	assert.Equal(t, "openai", rows[0].Provider)
+	assert.JSONEq(t, requestBody, rows[0].RequestBody)
+	assert.JSONEq(t, responseBody, rows[0].ResponseBody)
+	var usage map[string]any
+	require.NoError(t, common.UnmarshalJsonStr(rows[0].UsageJSON, &usage))
+	metadata, ok := usage["other"].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, "tiered_expr", metadata["billing_mode"])
+	assert.Equal(t, map[string]any{"channel_id": float64(3)}, metadata["admin_info"])
+	assert.Equal(t, map[string]any{"source": "merge-test"}, metadata["root_info"])
+}
+
+// Regression for capacity pressure after a failed backup. Logical byte counts
+// exercise GiB settings without allocating large request bodies.
+func TestConversationLogCapacityCleanupPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		name                               string
+		ageUnsafe, capacityUnsafe, expired bool
+		wantIDs                            []int
+	}{
+		{"safe-default", false, false, true, []int{1, 2}},
+		{"legacy-age-opt-in-does-not-authorize-capacity", true, false, false, []int{1, 2}},
+		{"explicit-capacity-loss", false, true, false, []int{2}},
+		{"explicit-age-loss", true, false, true, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setupConversationExportJobTestDB(t)
+			old := conversation_log_setting.GetSetting()
+			t.Cleanup(func() {
+				updateConversationLogTestSettings(t, map[string]string{
+					"retention_days": fmt.Sprint(old.RetentionDays), "max_storage_gb": fmt.Sprint(old.MaxStorageGB),
+					"retention_delete_unexported": fmt.Sprint(old.RetentionDeleteUnexported),
+					"capacity_delete_unexported":  fmt.Sprint(old.CapacityDeleteUnexported),
+				})
+			})
+			updateConversationLogTestSettings(t, map[string]string{
+				"retention_days": "1", "max_storage_gb": "1",
+				"retention_delete_unexported": fmt.Sprint(tc.ageUnsafe),
+				"capacity_delete_unexported":  fmt.Sprint(tc.capacityUnsafe),
+			})
+			created := common.GetTimestamp()
+			if tc.expired {
+				created -= 3 * 24 * 3600
+			}
+			rows := []*model.ConversationLog{
+				{CreatedAt: created, StorageBytes: 1 << 30, ValidationStatus: ConversationValidationValid},
+				{CreatedAt: created + 1, StorageBytes: 1 << 29, ValidationStatus: ConversationValidationNonCompliant},
+				{CreatedAt: created + 2, StorageBytes: 1 << 30, ExportedAt: created + 3},
+			}
+			require.NoError(t, model.CreateConversationLogs(rows, 3))
+			// Legacy nullable export markers must be protected too.
+			require.NoError(t, model.LOG_DB.Model(&model.ConversationLog{}).Where("id = ?", rows[1].Id).Update("exported_at", nil).Error)
+			model.InvalidateConversationLogStatsCache()
+			cleanupConversationLogs(context.Background())
+			var ids []int
+			require.NoError(t, model.LOG_DB.Model(&model.ConversationLog{}).Order("id").Pluck("id", &ids).Error)
+			assert.Equal(t, len(tc.wantIDs), len(ids))
+			for i, ordinal := range tc.wantIDs {
+				require.Greater(t, len(ids), i)
+				assert.Equal(t, rows[ordinal-1].Id, ids[i])
+			}
+		})
+	}
+}
+
+func TestConversationLogCapacityPausesAndResumesAdmission(t *testing.T) {
+	setupConversationExportJobTestDB(t)
+	old := conversation_log_setting.GetSetting()
+	oldConfigured := common.ConversationLogStoreConfigured
+	common.ConversationLogStoreConfigured = true
+	t.Cleanup(func() {
+		common.ConversationLogStoreConfigured = oldConfigured
+		updateConversationLogTestSettings(t, map[string]string{
+			"max_storage_gb": fmt.Sprint(old.MaxStorageGB), "capture_enabled": fmt.Sprint(old.CaptureEnabled),
+			"async_write_enabled": fmt.Sprint(old.AsyncWriteEnabled), "capture_pause_disk_used_gb": fmt.Sprint(old.CapturePauseDiskUsedGB),
+			"retention_days": fmt.Sprint(old.RetentionDays), "capacity_delete_unexported": fmt.Sprint(old.CapacityDeleteUnexported),
+		})
+	})
+	updateConversationLogTestSettings(t, map[string]string{"max_storage_gb": "1", "capture_enabled": "true", "capture_pause_disk_used_gb": "0", "retention_days": "0", "capacity_delete_unexported": "false"})
+	full := &model.ConversationLog{CreatedAt: common.GetTimestamp(), StorageBytes: 1 << 30, ValidationStatus: ConversationValidationValid}
+	require.NoError(t, model.CreateConversationLog(full))
+	model.InvalidateConversationLogStatsCache() // also simulates an empty cache on restart
+	waitConversationLogCapacityStatus(t)
+	for _, async := range []bool{false, true} {
+		updateConversationLogTestSettings(t, map[string]string{"async_write_enabled": fmt.Sprint(async)})
+		ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"test","input":"test"}`))
+		info := &relaycommon.RelayInfo{RelayFormat: types.RelayFormatOpenAIResponses, ChannelMeta: &relaycommon.ChannelMeta{ChannelOtherSettings: dto.ChannelOtherSettings{ConversationLogEnabled: true}}}
+		StartConversationCapture(ctx, info)
+		assert.Nil(t, info.ConversationCapture, "capture must pause without affecting relay")
+		recordConversationLog(ctx, &model.ConversationLog{RequestId: "must-not-be-admitted", StorageBytes: 1})
+		var count int64
+		require.NoError(t, model.LOG_DB.Model(&model.ConversationLog{}).Count(&count).Error)
+		assert.EqualValues(t, 1, count, "sync and async admission must both pause")
+	}
+	// Already accepted queue entries must flush, not disappear at the watermark.
+	flushConversationLogBatch([]*model.ConversationLog{{CreatedAt: common.GetTimestamp(), RequestId: "already-accepted", StorageBytes: 1}})
+	status := waitConversationLogCapacityStatus(t)
+	assert.True(t, status.Available)
+	assert.True(t, status.CapturePaused)
+	// Completed backups can now be safely reclaimed; admission recovers.
+	require.NoError(t, model.MarkConversationLogsExported([]int{full.Id}, "all-targets-succeeded", common.GetTimestamp()))
+	cleanupConversationLogs(context.Background())
+	assert.False(t, waitConversationLogCapacityStatus(t).CapturePaused)
+	updateConversationLogTestSettings(t, map[string]string{"async_write_enabled": "false"})
+	recordConversationLog(nil, &model.ConversationLog{RequestId: "resumed", StorageBytes: 1})
+	var count int64
+	require.NoError(t, model.LOG_DB.Model(&model.ConversationLog{}).Where("request_id = ?", "resumed").Count(&count).Error)
+	assert.EqualValues(t, 1, count)
+	// Exactly at the watermark must not deadlock admission after all records
+	// become exported: capacity cleanup makes room rather than leaving equality.
+	require.NoError(t, model.LOG_DB.Model(&model.ConversationLog{}).Where("id > ?", 0).Updates(map[string]any{"storage_bytes": int64(1 << 29), "exported_at": common.GetTimestamp()}).Error)
+	model.InvalidateConversationLogStatsCache()
+	assert.True(t, waitConversationLogCapacityStatus(t).CapturePaused)
+	cleanupConversationLogs(context.Background())
+	assert.False(t, waitConversationLogCapacityStatus(t).CapturePaused)
+	// Never interpret a database/statistics error as zero usage.
+	require.NoError(t, model.LOG_DB.Migrator().DropTable(&model.ConversationLog{}))
+	model.InvalidateConversationLogStatsCache()
+	status = BuildConversationLogCapacityStatus(conversation_log_setting.GetSetting())
+	assert.False(t, status.Available)
+	assert.True(t, status.CapturePaused)
+	updateConversationLogTestSettings(t, map[string]string{"max_storage_gb": "0"})
+	assert.False(t, BuildConversationLogCapacityStatus(conversation_log_setting.GetSetting()).CapturePaused, "zero explicitly disables the watermark")
+}
+
+func TestConversationLogCapacityTrimStopsAfterEnoughBytes(t *testing.T) {
+	setupConversationExportJobTestDB(t)
+	rows := []*model.ConversationLog{
+		{CreatedAt: 1, StorageBytes: 100, ExportedAt: 10},
+		{CreatedAt: 2, StorageBytes: 100, ExportedAt: 20},
+		{CreatedAt: 3, StorageBytes: 100, ExportedAt: -1},
+	}
+	require.NoError(t, model.CreateConversationLogs(rows, 3))
+	deleted, err := model.TrimConversationLogsByStorageLimit(context.Background(), 250, 0, false)
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, deleted, "do not delete an entire batch when one row suffices")
+	deleted, err = model.TrimConversationLogsByStorageLimit(context.Background(), 1, 1, false)
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, deleted)
+	var remaining []model.ConversationLog
+	require.NoError(t, model.LOG_DB.Find(&remaining).Error)
+	require.Len(t, remaining, 1)
+	assert.Equal(t, rows[2].Id, remaining[0].Id, "negative export marker remains protected")
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	deleted, err = model.TrimConversationLogsByStorageLimit(cancelled, 1, 1, true)
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Zero(t, deleted)
+}
+
+// Wait for an observable fresh result, not a sleep: admission is deliberately
+// closed while its first background statistics query is outstanding.
+func waitConversationLogCapacityStatus(t *testing.T) ConversationLogCapacityStatus {
+	t.Helper()
+	var status ConversationLogCapacityStatus
+	require.Eventually(t, func() bool {
+		status = BuildConversationLogCapacityStatus(conversation_log_setting.GetSetting())
+		return status.Available
+	}, 5*time.Second, time.Millisecond)
+	return status
+}
+
+func TestConversationLogCapacityAdmissionDoesNotWaitForDatabase(t *testing.T) {
+	setupConversationExportJobTestDB(t)
+	restoreConversationLogTestSettings(t)
+	old := conversation_log_setting.GetSetting()
+	oldConfigured := common.ConversationLogStoreConfigured
+	common.ConversationLogStoreConfigured = true
+	t.Cleanup(func() {
+		common.ConversationLogStoreConfigured = oldConfigured
+		updateConversationLogTestSettings(t, map[string]string{
+			"max_storage_gb":             fmt.Sprint(old.MaxStorageGB),
+			"capture_pause_disk_used_gb": fmt.Sprint(old.CapturePauseDiskUsedGB),
+		})
+	})
+	updateConversationLogTestSettings(t, map[string]string{
+		"capture_enabled": "true", "async_write_enabled": "false",
+		"max_storage_gb": "1", "capture_pause_disk_used_gb": "0",
+	})
+
+	// Hold the fixture's only SQL connection. The real aggregate query cannot
+	// complete until it is released; relay admission must still return.
+	db := model.LOG_DB
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	conn, err := sqlDB.Conn(context.Background())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	started := make(chan context.Context, 1)
+	require.NoError(t, db.Callback().Row().Before("gorm:row").Register("capacity-query-started", func(tx *gorm.DB) {
+		select {
+		case started <- tx.Statement.Context:
+		default:
+		}
+	}))
+	// Do not mutate callback registration while a refresh might be using it;
+	// this fixture owns the database and discards it after the test.
+	model.InvalidateConversationLogStatsCache()
+	returned := make(chan *relaycommon.RelayInfo, 1)
+	go func() {
+		ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"test","input":"test"}`))
+		info := &relaycommon.RelayInfo{RelayFormat: types.RelayFormatOpenAIResponses, ChannelMeta: &relaycommon.ChannelMeta{ChannelOtherSettings: dto.ChannelOtherSettings{ConversationLogEnabled: true}}}
+		StartConversationCapture(ctx, info)
+		recordConversationLog(ctx, &model.ConversationLog{RequestId: "paused-while-sql-blocked", StorageBytes: 1})
+		returned <- info
+	}()
+	select {
+	case queryCtx := <-started:
+		_, bounded := queryCtx.Deadline()
+		assert.True(t, bounded, "background capacity SQL must have a deadline")
+	case <-time.After(5 * time.Second):
+		t.Fatal("capacity query did not start")
+	}
+	select {
+	case info := <-returned:
+		assert.Nil(t, info.ConversationCapture, "unknown capacity pauses capture only")
+	case <-time.After(time.Second):
+		t.Fatal("relay admission waited for the blocked statistics query")
+	}
+	require.NoError(t, conn.Close())
+	status := BuildConversationLogCapacityStatusForManagement(context.Background(), conversation_log_setting.GetSetting())
+	require.True(t, status.Available, "management must return the refreshed observation without polling")
+	assert.Zero(t, status.StorageBytes)
+	assert.False(t, status.CapturePaused)
+	var count int64
+	require.NoError(t, db.Model(&model.ConversationLog{}).Count(&count).Error)
+	assert.Zero(t, count, "record admission must also stay closed while statistics are pending")
+
+	// Inserts do not invalidate capacity on every request: freshness remains
+	// bounded by TTL, while explicit cleanup invalidation starts a new epoch.
+	require.NoError(t, model.CreateConversationLog(&model.ConversationLog{StorageBytes: 123}))
+	status = BuildConversationLogCapacityStatus(conversation_log_setting.GetSetting())
+	assert.True(t, status.Available)
+	assert.Zero(t, status.StorageBytes)
+	model.InvalidateConversationLogStatsCache()
+	assert.EqualValues(t, 123, waitConversationLogCapacityStatus(t).StorageBytes)
 }

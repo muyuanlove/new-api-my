@@ -1,9 +1,14 @@
 package model
 
 import (
+	"fmt"
+	"os"
 	"testing"
+	"time"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/glebarez/sqlite"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 )
@@ -11,6 +16,10 @@ import (
 func TestMigrateConversationS3UploadLogColumnsBackfillsLegacyETag(t *testing.T) {
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
 	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = sqlDB.Close() })
 
 	require.NoError(t, db.Exec(`
 		CREATE TABLE conversation_s3_upload_logs (
@@ -20,10 +29,185 @@ func TestMigrateConversationS3UploadLogColumnsBackfillsLegacyETag(t *testing.T) 
 	`).Error)
 	require.NoError(t, db.Exec("INSERT INTO conversation_s3_upload_logs (id, e_tag) VALUES (1, 'legacy-etag')").Error)
 	require.NoError(t, db.AutoMigrate(&ConversationS3UploadLog{}))
-	require.NoError(t, migrateConversationS3UploadLogColumns(db))
+	require.NoError(t, db.Exec("INSERT INTO conversation_s3_upload_logs (id, e_tag, etag) VALUES (2, 'older-etag', 'current-etag')").Error)
+	for range 2 {
+		require.NoError(t, migrateConversationS3UploadLogColumns(db))
+	}
 
 	require.True(t, db.Migrator().HasColumn(&ConversationS3UploadLog{}, "etag"))
 	var etag string
 	require.NoError(t, db.Raw("SELECT etag FROM conversation_s3_upload_logs WHERE id = 1").Scan(&etag).Error)
 	require.Equal(t, "legacy-etag", etag)
+	require.NoError(t, db.Raw("SELECT etag FROM conversation_s3_upload_logs WHERE id = 2").Scan(&etag).Error)
+	assert.Equal(t, "current-etag", etag)
+}
+
+func TestConversationLogStoreMigrationPreservesData(t *testing.T) {
+	for _, dialect := range []common.DatabaseType{common.DatabaseTypeSQLite, common.DatabaseTypeMySQL, common.DatabaseTypePostgreSQL} {
+		t.Run(string(dialect), func(t *testing.T) {
+			for _, existing := range []bool{false, true} {
+				name := "fresh"
+				if existing {
+					name = "existing"
+				}
+				t.Run(name, func(t *testing.T) {
+					mainDB, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+					require.NoError(t, err)
+					mainSQL, err := mainDB.DB()
+					require.NoError(t, err)
+					mainSQL.SetMaxOpenConns(1)
+					t.Cleanup(func() { _ = mainSQL.Close() })
+
+					logDB := conversationMigrationTestDB(t, dialect)
+					var version string
+					versionSQL := "SELECT version()"
+					if dialect == common.DatabaseTypeSQLite {
+						versionSQL = "SELECT sqlite_version()"
+					}
+					require.NoError(t, logDB.Raw(versionSQL).Scan(&version).Error)
+					t.Logf("%s %s", dialect, version)
+
+					previousDB, previousLogDB := DB, LOG_DB
+					previousMainType, previousLogType := common.MainDatabaseType(), common.LogDatabaseType()
+					previousStoreConfigured := common.ConversationLogStoreConfigured
+					previousPartitioningEnabled := common.ConversationLogPartitioningEnabled
+					DB, LOG_DB = mainDB, logDB
+					common.SetDatabaseTypes(common.DatabaseTypeSQLite, dialect)
+					common.ConversationLogStoreConfigured = true
+					// An accidental partition flag must not change non-PG migration paths.
+					// PostgreSQL partition behavior has its own integration test.
+					common.ConversationLogPartitioningEnabled = dialect != common.DatabaseTypePostgreSQL
+					initCol()
+					t.Cleanup(func() {
+						DB, LOG_DB = previousDB, previousLogDB
+						common.SetDatabaseTypes(previousMainType, previousLogType)
+						common.ConversationLogStoreConfigured = previousStoreConfigured
+						common.ConversationLogPartitioningEnabled = previousPartitioningEnabled
+						initCol()
+					})
+
+					if existing {
+						// These model schemas are unchanged from the pre-merge fork. Seed
+						// representative content and export metadata before startup migrations.
+						require.NoError(t, logDB.AutoMigrate(&ConversationLog{}, &ConversationExportJob{}, &ConversationS3UploadLog{}))
+					} else {
+						require.False(t, logDB.Migrator().HasTable(&ConversationLog{}))
+						require.NoError(t, migrateLOGDB())
+					}
+
+					conversation := ConversationLog{
+						Id: 17, CreatedAt: 1700000000, RequestId: "request-preserved",
+						UserId: 23, Username: "test-user", ChannelId: 4, Group: "default",
+						ModelName: "test-model", SessionId: "session-preserved", Provider: "openai",
+						RequestBody:      `{"model":"test-model","input":[{"role":"user","content":"保留请求"}]}`,
+						ResponseBody:     `{"id":"response-preserved","output":[{"type":"message","content":[{"type":"output_text","text":"保留响应"}]}]}`,
+						ValidationStatus: "valid", StorageBytes: 512, ExportedAt: 1700000100, ExportBatchId: "batch-preserved",
+					}
+					job := ConversationExportJob{
+						Id: 9, JobId: "job-preserved", CreatedAt: 1700000000, UpdatedAt: 1700000100,
+						Mode: "api_hijack_jsonl", FilterJSON: `{"provider":"openai"}`,
+						Status: ConversationExportJobStatusCompleted, ExportedRecords: 1,
+						ShardCount: 1, S3Upload: true, LimitRecords: 10000,
+						ManifestPath: "exports/job-preserved/manifest.json", BatchId: "batch-preserved",
+					}
+					upload := ConversationS3UploadLog{
+						Id: 5, JobId: job.JobId, CreatedAt: 1700000000, UpdatedAt: 1700000100,
+						Status: ConversationS3UploadStatusSucceeded, Bucket: "test-bucket",
+						ObjectKey: "archive/shard.jsonl.gz", FileSize: 256, ContentSHA256: "content-digest", ETag: "etag-preserved",
+					}
+					require.NoError(t, logDB.Create(&conversation).Error)
+					require.NoError(t, CreateConversationExportJob(&job))
+					require.NoError(t, CreateConversationS3UploadLog(&upload))
+
+					for range 2 {
+						require.NoError(t, migrateLOGDB())
+						storedConversation, err := GetConversationLogByID(conversation.Id)
+						require.NoError(t, err)
+						assert.Equal(t, conversation, *storedConversation)
+						storedJob, err := GetConversationExportJobByJobID(job.JobId)
+						require.NoError(t, err)
+						assert.Equal(t, job, *storedJob)
+						uploads, total, err := ListConversationS3UploadLogs(0, 10, job.JobId)
+						require.NoError(t, err)
+						require.Len(t, uploads, 1)
+						assert.EqualValues(t, 1, total)
+						assert.Equal(t, upload, *uploads[0])
+						assert.True(t, logDB.Migrator().HasIndex(&ConversationLog{}, "idx_conversation_logs_session_created_id"))
+						assert.True(t, logDB.Migrator().HasIndex(&ConversationExportJob{}, "idx_conversation_export_jobs_job_id"))
+						assert.True(t, logDB.Migrator().HasTable(&AuditLog{}), "upstream audit logs must still migrate")
+						assert.True(t, logDB.Migrator().HasTable(&Log{}), "upstream usage logs must still migrate")
+						assert.False(t, mainDB.Migrator().HasTable(&ConversationLog{}), "dedicated log migration must not write into the primary DB")
+					}
+					duplicate := job
+					duplicate.Id = 0
+					require.Error(t, CreateConversationExportJob(&duplicate), "export job IDs must remain unique after repeated migration")
+				})
+			}
+		})
+	}
+}
+
+// Every non-SQLite case creates its own schema/database inside the explicitly
+// configured test server. No existing table in TEST_*_DSN is modified.
+func conversationMigrationTestDB(t *testing.T, dialect common.DatabaseType) *gorm.DB {
+	t.Helper()
+	var db *gorm.DB
+	var err error
+	if dialect == common.DatabaseTypeSQLite {
+		db, err = gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	} else {
+		env := "TEST_MYSQL_DSN"
+		if dialect == common.DatabaseTypePostgreSQL {
+			env = "TEST_POSTGRES_DSN"
+		}
+		if os.Getenv(env) == "" {
+			t.Skip(env + " is not configured")
+		}
+		db, _, err = chooseDB(env, true)
+	}
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	if dialect == common.DatabaseTypeSQLite {
+		return db
+	}
+	schemaName := fmt.Sprintf("conversation_migration_%d", time.Now().UnixNano())
+	if dialect == common.DatabaseTypeMySQL {
+		require.NoError(t, db.Exec("CREATE DATABASE "+schemaName+" CHARACTER SET utf8mb4").Error)
+		t.Cleanup(func() { assert.NoError(t, db.Exec("DROP DATABASE "+schemaName).Error) })
+		// USE is not supported by MySQL's prepared-statement protocol. The
+		// fixture owns one connection, so select its private database directly.
+		_, err := sqlDB.Exec("USE " + schemaName)
+		require.NoError(t, err)
+	} else {
+		require.NoError(t, db.Exec("CREATE SCHEMA "+schemaName).Error)
+		t.Cleanup(func() { assert.NoError(t, db.Exec("DROP SCHEMA "+schemaName+" CASCADE").Error) })
+		require.NoError(t, db.Exec("SET search_path TO "+schemaName).Error)
+	}
+	return db
+}
+
+func TestInitLogDBWithoutDedicatedDSNDisablesConversationCapture(t *testing.T) {
+	previousLogDB := LOG_DB
+	previousMainType, previousLogType := common.MainDatabaseType(), common.LogDatabaseType()
+	previousStoreConfigured := common.ConversationLogStoreConfigured
+	previousMaster := common.IsMasterNode
+	t.Cleanup(func() {
+		LOG_DB = previousLogDB
+		common.SetDatabaseTypes(previousMainType, previousLogType)
+		common.ConversationLogStoreConfigured = previousStoreConfigured
+		common.IsMasterNode = previousMaster
+		initCol()
+	})
+	t.Setenv("LOG_SQL_DSN", "")
+	common.IsMasterNode = false
+	common.ConversationLogStoreConfigured = true
+	common.SetDatabaseTypes(common.DatabaseTypeSQLite, common.DatabaseTypePostgreSQL)
+
+	require.NoError(t, InitLogDB())
+	assert.Same(t, DB, LOG_DB)
+	assert.Equal(t, common.DatabaseTypeSQLite, common.LogDatabaseType())
+	assert.False(t, common.ConversationLogStoreConfigured)
 }

@@ -39,7 +39,7 @@ func recordConversationLog(ctx *gin.Context, log *model.ConversationLog) {
 		return
 	}
 	setting := conversation_log_setting.GetSetting()
-	if !setting.CaptureEnabled || conversationCapturePausedByDisk(setting) {
+	if !setting.CaptureEnabled || conversationCapturePausedByDisk(setting) || conversationCapturePausedByCapacity(setting) {
 		return
 	}
 	if setting.AsyncWriteEnabled {
@@ -200,6 +200,9 @@ func resetConversationLogWriteTimer(timer *time.Timer) {
 	timer.Reset(conversationLogWriteFlushInterval())
 }
 
+// Flush records already accepted into the bounded queue even if admission is
+// now paused. The capacity watermark stops new admissions, not durable writes
+// of queued captures; dropping these would silently lose previously accepted data.
 func flushConversationLogBatch(batch []*model.ConversationLog) {
 	if len(batch) == 0 {
 		return

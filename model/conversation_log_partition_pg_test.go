@@ -11,8 +11,9 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
-	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 )
 
@@ -29,15 +30,30 @@ func TestPartitionIntegration(t *testing.T) {
 	if dsn == "" {
 		t.Skip("PG_TEST_DSN not set")
 	}
-	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{})
+	// Exercise the same migration dialector and connection options as startup.
+	db, _, err := chooseDB("PG_TEST_DSN", true)
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatalf("get sql DB: %v", err)
+	}
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	previousLogDB := LOG_DB
+	previousLogType := common.LogDatabaseType()
+	previousStoreConfigured := common.ConversationLogStoreConfigured
+	previousPartitioningEnabled := common.ConversationLogPartitioningEnabled
+	t.Cleanup(func() {
+		LOG_DB = previousLogDB
+		common.SetLogDatabaseType(previousLogType)
+		common.ConversationLogStoreConfigured = previousStoreConfigured
+		common.ConversationLogPartitioningEnabled = previousPartitioningEnabled
+	})
 
 	// Wire the package globals/flags the partition code reads.
 	LOG_DB = db
-	common.LogSqlType = common.DatabaseTypePostgreSQL
-	common.UsingPostgreSQL = true
+	common.SetLogDatabaseType(common.DatabaseTypePostgreSQL)
 	common.ConversationLogStoreConfigured = true
 	common.ConversationLogPartitioningEnabled = true
 
@@ -127,17 +143,20 @@ func TestPartitionIntegration(t *testing.T) {
 		t.Fatal("mark exported did not update the row")
 	}
 
-	// 5) DROP gate: old partition still has a valid+unexported? No — oldHour rows
-	//    are exported(valid) + invalid(unexported). Invalid must NOT block drop.
-	cutoff := now - 24*3600 // retention 1 day; oldHour (100h ago) is older
+	// 5) An invalid unexported row protects the whole partition too. Only
+	// marking every row exported permits retention-based DROP.
+	cutoff := now - 24*3600
+	_, err = DropExportedConversationLogPartitions(context.Background(), cutoff, "valid")
+	require.NoError(t, err)
+	var oldPresent bool
+	require.NoError(t, db.Raw(`SELECT to_regclass(?) IS NOT NULL`, partitionNameForStart(oldHour)).Scan(&oldPresent).Error)
+	require.True(t, oldPresent, "invalid unexported records must block DROP")
+	require.NoError(t, MarkConversationLogsExported([]int{rows[3].Id}, "batch-invalid", now))
 	dropped, err := DropExportedConversationLogPartitions(context.Background(), cutoff, "valid")
-	if err != nil {
-		t.Fatalf("DropExportedConversationLogPartitions: %v", err)
-	}
-	t.Logf("dropped %d old partitions", dropped)
-	if dropped == 0 {
-		t.Fatal("expected the old partition (only exported+invalid rows) to be dropped")
-	}
+	require.NoError(t, err)
+	assert.Positive(t, dropped)
+	require.NoError(t, db.Raw(`SELECT to_regclass(?) IS NOT NULL`, partitionNameForStart(oldHour)).Scan(&oldPresent).Error)
+	assert.False(t, oldPresent, "fully exported partitions remain reclaimable")
 
 	// 6) Negative gate: an old partition with a valid+unexported row must NOT drop.
 	old2 := partitionHourStart(now) - 200*3600
@@ -293,6 +312,118 @@ func TestPartitionIntegration(t *testing.T) {
 		t.Fatal("exported-size cap should have dropped at least one exported partition")
 	}
 	t.Logf("exported-size cap OK: dropped %d", edropped)
+
+	// Every automatic DROP path protects every validation status, including
+	// legacy NULL/negative export markers, and rechecks under a write lock.
+	cleanups := []struct {
+		name string
+		run  func(context.Context) (int, error)
+	}{
+		{"retention", func(ctx context.Context) (int, error) {
+			return DropExportedConversationLogPartitions(ctx, cutoff, "valid")
+		}},
+		{"total_size", func(ctx context.Context) (int, error) {
+			return DropOldestExportedPartitionsToFitStorage(ctx, 1, "valid")
+		}},
+		{"exported_size", func(ctx context.Context) (int, error) {
+			return DropOldestExportedPartitionsToFitExportedSize(ctx, 1, "valid")
+		}},
+	}
+	for _, cleanup := range cleanups {
+		t.Run(cleanup.name+"_protects_all_unexported", func(t *testing.T) {
+			var protectedNames []string
+			for _, status := range []any{"valid", "invalid", "non_compliant", nil} {
+				for _, exportedAt := range []any{int64(0), int64(-1), nil} {
+					hs := partitionHourStart(now) - int64(500+len(protectedNames))*3600
+					mustExec(t, db, sprintfPartition(hs))
+					require.NoError(t, db.Exec(`INSERT INTO conversation_logs
+						(created_at, validation_status, exported_at) VALUES (?, ?, ?)`, hs+1, status, exportedAt).Error)
+					protectedNames = append(protectedNames, partitionNameForStart(hs))
+				}
+			}
+			fullyExported := partitionHourStart(now) - 520*3600
+			mustExec(t, db, sprintfPartition(fullyExported))
+			require.NoError(t, db.Create(&ConversationLog{CreatedAt: fullyExported + 1, ExportedAt: now}).Error)
+			dropped, err := cleanup.run(context.Background())
+			require.NoError(t, err)
+			assert.Positive(t, dropped, "fully exported partitions remain reclaimable")
+			for _, name := range protectedNames {
+				var count int64
+				require.NoError(t, db.Table(name).Count(&count).Error)
+				assert.Equal(t, int64(1), count, name)
+			}
+			overview, err := GetConversationLogPartitionStats()
+			require.NoError(t, err)
+			for _, partition := range overview.Partitions {
+				assert.False(t, partition.Droppable, "unexported row must also protect UI eligibility: %s", partition.Name)
+				assert.Equal(t, int64(1), partition.Total)
+			}
+			require.NoError(t, db.Model(&ConversationLog{}).Where("exported_at <= 0 OR exported_at IS NULL").Update("exported_at", now).Error)
+			dropped, err = cleanup.run(context.Background())
+			require.NoError(t, err)
+			assert.Equal(t, len(protectedNames), dropped, "export marks unlock all protected partitions")
+		})
+
+		t.Run(cleanup.name+"_waits_for_concurrent_insert", func(t *testing.T) {
+			hs := partitionHourStart(now) - 600*3600
+			name := partitionNameForStart(hs)
+			mustExec(t, db, sprintfPartition(hs))
+			require.NoError(t, db.Create(&ConversationLog{CreatedAt: hs + 1, ExportedAt: now}).Error)
+
+			writer := db.Begin()
+			require.NoError(t, writer.Error)
+			defer writer.Rollback()
+			require.NoError(t, writer.Create(&ConversationLog{CreatedAt: hs + 2, ValidationStatus: "invalid"}).Error)
+			var writerPID int
+			require.NoError(t, writer.Raw("SELECT pg_backend_pid()").Scan(&writerPID).Error)
+
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			type outcome struct {
+				dropped int
+				err     error
+			}
+			finished := make(chan outcome, 1)
+			settled := make(chan struct{})
+			go func() {
+				defer close(settled)
+				dropped, err := cleanup.run(ctx)
+				finished <- outcome{dropped, err}
+			}()
+			defer func() {
+				cancel()
+				writer.Rollback()
+				<-settled
+			}()
+			// Synchronize on the actual blocked lock, not on an assumed delay.
+			require.Eventually(t, func() bool {
+				var waiting bool
+				err := db.Raw(`SELECT EXISTS (
+					SELECT 1 FROM pg_locks
+					WHERE relation = 'conversation_logs'::regclass
+					AND mode = 'AccessExclusiveLock' AND NOT granted
+					AND ? = ANY(pg_blocking_pids(pid))
+				)`, writerPID).Scan(&waiting).Error
+				return err == nil && waiting
+			}, 5*time.Second, 10*time.Millisecond, "cleanup must lock before its final export check")
+			require.NoError(t, writer.Commit().Error)
+			select {
+			case result := <-finished:
+				require.NoError(t, result.err)
+				assert.Zero(t, result.dropped)
+			case <-ctx.Done():
+				t.Fatal("cleanup did not finish after writer committed")
+			}
+			var count int64
+			require.NoError(t, db.Table(name).Count(&count).Error)
+			assert.Equal(t, int64(2), count, "concurrently inserted unexported row must survive")
+			require.NoError(t, db.Table(name).Where("exported_at = 0").Update("exported_at", now).Error)
+			dropped, err := cleanup.run(context.Background())
+			require.NoError(t, err)
+			assert.Equal(t, 1, dropped)
+		})
+	}
+
 }
 
 func mustExec(t *testing.T, db *gorm.DB, sql string) {

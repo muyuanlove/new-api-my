@@ -95,7 +95,7 @@ func exportCompressionLevel() int {
 }
 
 func capSQLiteBatchSize(size int) int {
-	if conversationLogDatabaseType() == common.DatabaseTypeSQLite && size > 900 {
+	if conversationLogDatabaseType() == string(common.DatabaseTypeSQLite) && size > 900 {
 		return 900
 	}
 	return size
@@ -158,7 +158,7 @@ func BuildConversationExportBatchRecommendation(summary model.ConversationLogSum
 
 	databaseType := conversationLogDatabaseType()
 	sqliteLimited := false
-	if databaseType == common.DatabaseTypeSQLite {
+	if databaseType == string(common.DatabaseTypeSQLite) {
 		sqliteLimited = mark > 900 || deleteSize > 900
 		if mark > 900 {
 			mark = 900
@@ -189,15 +189,9 @@ func BuildConversationExportBatchRecommendation(summary model.ConversationLogSum
 
 func conversationLogDatabaseType() string {
 	if os.Getenv("LOG_SQL_DSN") != "" {
-		return common.LogSqlType
+		return string(common.LogDatabaseType())
 	}
-	if common.UsingPostgreSQL {
-		return common.DatabaseTypePostgreSQL
-	}
-	if common.UsingMySQL {
-		return common.DatabaseTypeMySQL
-	}
-	return common.DatabaseTypeSQLite
+	return string(common.MainDatabaseType())
 }
 
 func recommendedScanRowsForBytes(averageBytes int64) int {

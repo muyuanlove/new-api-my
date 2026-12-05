@@ -25,7 +25,7 @@ import { UserProvider } from './context/User';
 import 'react-toastify/dist/ReactToastify.css';
 import { StatusProvider } from './context/Status';
 import { ThemeProvider } from './context/Theme';
-import PageLayout from './components/layout/PageLayout';
+import CompanionApp from './CompanionApp';
 import './i18n/i18n';
 import './index.css';
 import { LocaleProvider } from '@douyinfe/semi-ui';
@@ -67,7 +67,7 @@ root.render(
         >
           <ThemeProvider>
             <SemiLocaleWrapper>
-              <PageLayout />
+              <CompanionApp />
             </SemiLocaleWrapper>
           </ThemeProvider>
         </BrowserRouter>
