@@ -455,7 +455,7 @@ func CreateConversationExportJob(ctx context.Context, userID int, req ExportJobC
 		return nil, fmt.Errorf("shard_max_bytes must be in [shard_target_bytes, %d]", maxBound)
 	}
 	if req.S3Upload {
-		if err := validateConversationS3Setting(settings.S3); err != nil {
+		if err := validateConversationS3Destinations(settings.S3); err != nil {
 			return nil, err
 		}
 	}
@@ -665,8 +665,31 @@ func snapshotConversationExportQuery(ctx context.Context, query model.Conversati
 	return query, nil
 }
 
+// Check persisted cancellation at commit boundaries as well as the periodic
+// watcher. Fast uploads can finish before the watcher's first tick. Once source
+// commit has begun it is not rolled back; a later cancellation preserves artifacts.
+func checkConversationExportJobActive(ctx context.Context, jobID string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	job, err := model.GetConversationExportJobByJobID(jobID)
+	if err != nil {
+		return fmt.Errorf("check export job cancellation: %w", err)
+	}
+	if job.Cancelled {
+		return context.Canceled
+	}
+	return ctx.Err()
+}
+
 // executeExportJob is the actual work: scan, shard, write gzip JSONL, manifest.
 func executeExportJob(ctx context.Context, job *model.ConversationExportJob) error {
+	if err := checkConversationExportJobActive(ctx, job.JobId); err != nil {
+		return err
+	}
+	// Freeze all destinations (including credentials and rotation settings) at
+	// execution start; queued jobs intentionally use the latest settings.
+	s3Setting := conversation_log_setting.GetSetting().S3
 	if job.LocalExportDisabled && !job.S3Upload {
 		return fmt.Errorf("local export disabled requires S3 upload")
 	}
@@ -720,10 +743,9 @@ func executeExportJob(ctx context.Context, job *model.ConversationExportJob) err
 	}
 	defer os.RemoveAll(tmpDir)
 
-	var s3Uploader *conversationExportS3ShardUploadPipeline
+	var s3Uploader conversationExportS3Uploader
 	if job.S3Upload {
-		s3Setting := conversation_log_setting.GetSetting().S3
-		uploader, err := newConversationExportS3ShardUploadPipeline(ctx, job, s3Setting)
+		uploader, err := newConversationExportS3Fanout(ctx, job, s3Setting)
 		if err != nil {
 			return err
 		}
@@ -843,6 +865,10 @@ func executeExportJob(ctx context.Context, job *model.ConversationExportJob) err
 		})
 	}
 
+	if err := checkConversationExportJobActive(ctx, job.JobId); err != nil {
+		return err
+	}
+
 	if state.totalRecordCount > 0 {
 		updateJobProgress(job.JobId, map[string]interface{}{
 			"progress": "marking exported source records",
@@ -908,6 +934,9 @@ func executeExportJob(ctx context.Context, job *model.ConversationExportJob) err
 	}
 
 	if job.LocalExportDisabled {
+		if err := checkConversationExportJobActive(ctx, job.JobId); err != nil {
+			return err
+		}
 		updateJobProgress(job.JobId, map[string]interface{}{
 			"progress": "removing local export artifacts",
 		})
@@ -988,7 +1017,7 @@ type shardWriterState struct {
 	totalUncompressed int64
 	totalCompressed   int64
 	compressor        *shardCompressorPool
-	s3Uploader        *conversationExportS3ShardUploadPipeline
+	s3Uploader        conversationExportS3Uploader
 	resultMu          sync.Mutex
 
 	// Session-mode cleanup ids. session_jsonl exports intentionally filter out
@@ -1407,6 +1436,8 @@ func (s *shardWriterState) appendLine(ctx context.Context, line []byte, recordID
 // few seconds — frequent enough for a live progress bar but cheap enough that
 // it doesn't dominate export time.
 func (s *shardWriterState) maybePushProgress(force bool) {
+	s.resultMu.Lock()
+	defer s.resultMu.Unlock()
 	if !force && time.Since(s.lastProgressAt) < 3*time.Second {
 		return
 	}
@@ -1571,13 +1602,17 @@ func (s *shardWriterState) closeCurrentShard(ctx context.Context) error {
 		},
 	}
 
+	// Compressor callbacks publish progress concurrently with shard production.
+	s.resultMu.Lock()
 	s.totalRecordCount += s.currentRecordCnt
 	s.totalSessionCount += s.currentSessionCnt
 	s.totalUncompressed += uncompressed
+	s.resultMu.Unlock()
 
 	if err := s.ensureCompressor(ctx).Submit(job); err != nil {
 		return err
 	}
+	s.resultMu.Lock()
 	updateJobProgress(s.jobID, map[string]interface{}{
 		"shard_count":        s.currentIndex,
 		"exported_records":   s.totalRecordCount,
@@ -1587,6 +1622,7 @@ func (s *shardWriterState) closeCurrentShard(ctx context.Context) error {
 		"progress":           fmt.Sprintf("shard %d queued for compression (%d records, %.2f GiB uncompressed)", s.currentIndex, s.currentRecordCnt, float64(s.totalUncompressed)/(1<<30)),
 	})
 	s.lastProgressAt = time.Now()
+	s.resultMu.Unlock()
 
 	s.currentDataWriters = nil
 	s.currentIDsFile = nil
@@ -1654,6 +1690,7 @@ func (s *shardWriterState) handleShardCompressionResult(ctx context.Context, res
 	totalUncompressed := s.totalUncompressed
 	totalRecordCount := s.totalRecordCount
 	totalSessionCount := s.totalSessionCount
+	s.lastProgressAt = time.Now()
 	s.resultMu.Unlock()
 
 	updateJobProgress(s.jobID, map[string]interface{}{
@@ -1664,8 +1701,6 @@ func (s *shardWriterState) handleShardCompressionResult(ctx context.Context, res
 		"compressed_bytes":   totalCompressed,
 		"progress":           fmt.Sprintf("compressed %d shard(s), %.2f GiB uncompressed", shardCount, float64(totalUncompressed)/(1<<30)),
 	})
-	s.lastProgressAt = time.Now()
-
 	if submitS3 && s.s3Uploader != nil {
 		return s.s3Uploader.SubmitShard(ctx, result.Shard)
 	}
@@ -3364,12 +3399,8 @@ func CleanupOrphanedExportJobs() {
 	if count > 0 {
 		common.SysLog(fmt.Sprintf("cleanup: %d orphaned export job(s) marked failed", count))
 	}
-	// Reclaim stranded output directories of failed jobs. The local-file cleanup
-	// (cleanupLocalExportArtifacts) only runs on the success path after S3 upload,
-	// so a job that failed or was orphaned by a restart leaves its partial/complete
-	// shards on disk forever — there is otherwise no GC for them. A failed job's
-	// output is incomplete garbage and its source records stay in the DB (re-exported
-	// by the next auto-export cycle), so removing the directory loses no data.
+	// Reclaim failed local-only jobs; failed S3 jobs must keep their artifacts
+	// until every destination has received its copy, including across restart.
 	reclaimFailedExportJobArtifacts()
 	// Wipe any .tmp/ in the export directory.
 	settings := conversation_log_setting.GetSetting()
@@ -3392,7 +3423,7 @@ func CleanupOrphanedExportJobs() {
 }
 
 // reclaimFailedExportJobArtifacts removes the on-disk output directories of every
-// failed export job that still records one, then clears the DB pointers so the
+// failed local-only export job that still records one, then clears the DB pointers so the
 // directory is reclaimed exactly once. Best-effort: individual failures are logged
 // and skipped rather than aborting the whole sweep.
 func reclaimFailedExportJobArtifacts() {
@@ -3404,6 +3435,9 @@ func reclaimFailedExportJobArtifacts() {
 	reclaimed := 0
 	for i := range jobs {
 		job := &jobs[i]
+		if job.S3Upload {
+			continue
+		}
 		dir := strings.TrimSpace(job.OutputDirectory)
 		// Guard against wiping the export root or a degenerate path if the column
 		// ever holds something unexpected.

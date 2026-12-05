@@ -3979,6 +3979,17 @@
     "下载失败": "Échec du téléchargement",
     "总进度": "Progression globale",
     "条记录": "enregistrements",
-    "原始": "Brut"
+    "原始": "Brut",
+    "S3 primary target and global settings": "Cible S3 principale et paramètres globaux",
+    "Additional S3 targets": "Cibles S3 supplémentaires",
+    "Additional S3 target {{number}}": "Cible S3 supplémentaire {{number}}",
+    "Target name": "Nom de la cible",
+    "Enable target": "Activer cette cible",
+    "Remove this additional S3 target?": "Supprimer cette cible S3 supplémentaire ?",
+    "Existing remote objects will not be deleted. Save settings to apply.": "Les objets distants existants ne seront pas supprimés. Enregistrez les paramètres pour appliquer.",
+    "Configure up to 7 additional targets (8 total). Upload concurrency and local cleanup are shared.": "Configurez jusqu’à 7 cibles supplémentaires (8 au total). La concurrence des envois et le nettoyage local sont partagés.",
+    "Turning off S3 upload disables all targets.": "Désactiver l’envoi S3 désactive toutes les cibles.",
+    "Local files are deleted only after every enabled target succeeds. Any target failure fails the upload and keeps local files.": "Les fichiers locaux ne sont supprimés qu’après la réussite de toutes les cibles actives. Tout échec fait échouer l’envoi et conserve les fichiers locaux.",
+    "Add S3 target": "Ajouter une cible S3"
   }
 }

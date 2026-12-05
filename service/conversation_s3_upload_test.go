@@ -2,17 +2,23 @@ package service
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/setting/conversation_log_setting"
-
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -182,4 +188,272 @@ func TestConversationS3ConnectionWritesAndDeletesProbeObject(t *testing.T) {
 	require.Equal(t, putPath, deletePath)
 	require.Contains(t, putBody, "connection test")
 	require.Empty(t, result.CleanupError)
+}
+
+// Run the real export path: no destination may make the source deletable until
+// every enabled destination has received every shard.
+func TestConversationS3MultiTargetExportCommit(t *testing.T) {
+	for _, failedBucket := range []string{"", "primary", "secondary", "cancel-during-upload", "cancel-before-start"} {
+		t.Run("failed="+failedBucket, func(t *testing.T) {
+			setupConversationExportJobTestDB(t)
+			old := conversation_log_setting.GetSetting()
+			oldS3, err := common.Marshal(old.S3)
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				updateConversationLogTestSettings(t, map[string]string{
+					"s3":                               string(oldS3),
+					"api_hijack_enforce_session_rules": fmt.Sprint(old.APIHijackEnforceSessionRules),
+				})
+			})
+			var mu sync.Mutex
+			bodies := make(map[string]map[string][]byte)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				parts := strings.SplitN(strings.TrimPrefix(r.URL.Path, "/"), "/", 2)
+				if len(parts) != 2 || r.Method != http.MethodPut {
+					w.WriteHeader(400)
+					return
+				}
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					w.WriteHeader(500)
+					return
+				}
+				bucket := parts[0]
+				if bucket == failedBucket {
+					http.Error(w, "unavailable", 503)
+					return
+				}
+				mu.Lock()
+				if bodies[bucket] == nil {
+					bodies[bucket] = make(map[string][]byte)
+				}
+				bodies[bucket][parts[1]] = body
+				mu.Unlock()
+				if failedBucket == "cancel-during-upload" {
+					if err := model.MarkConversationExportJobCancelled("multi-target"); err != nil {
+						http.Error(w, "test cancellation failed", 500)
+						return
+					}
+				}
+				w.Header().Set("ETag", "test")
+			}))
+			defer server.Close()
+			setting := conversation_log_setting.S3Setting{
+				Enabled: true, Endpoint: server.URL, Region: "test", Bucket: "primary",
+				AccessKey: "test-ak", SecretKey: "test-sk", Prefix: "exports", UploadConcurrency: 2,
+				DeleteLocalAfterUpload: true,
+				AdditionalTargets: []conversation_log_setting.S3TargetSetting{
+					{Name: "replica", Enabled: true, Endpoint: server.URL, Region: "test", Bucket: "secondary", AccessKey: "test-ak", SecretKey: "test-sk", Prefix: "exports"},
+					{Name: "disabled incomplete draft", Enabled: false},
+				},
+			}
+			raw, err := common.Marshal(setting)
+			require.NoError(t, err)
+			updateConversationLogTestSettings(t, map[string]string{"s3": string(raw), "api_hijack_enforce_session_rules": "false"})
+			for i, record := range []struct{ path, format, request, response string }{
+				{"/v1/responses", "openai_responses", `{"model":"gpt-5","input":"hi"}`, `{"output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}],"usage":{"total_tokens":3}}`},
+				{"/v1/messages", "claude", `{"model":"claude","messages":[{"role":"user","content":"hi"}]}`, `{"content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":1,"output_tokens":1}}`},
+			} {
+				require.NoError(t, model.CreateConversationLog(&model.ConversationLog{
+					CreatedAt: 1710000000 + int64(i), SessionId: fmt.Sprintf("s%d", i),
+					Provider: "test", RequestPath: record.path, RelayFormat: record.format,
+					RequestBody: record.request, ResponseBody: record.response,
+					RequestTime: 1710000000 + int64(i), ResponseTime: 1710000001 + int64(i),
+					ValidationStatus: ConversationValidationValid,
+				}))
+			}
+			job := &model.ConversationExportJob{
+				JobId: "multi-target", Mode: conversation_log_setting.ExportModeAPIHijackJSONL,
+				CreatedAt: 1710000000, Trigger: "auto", Status: model.ConversationExportJobStatusRunning,
+				OutputDirectory: filepath.Join(t.TempDir(), "export"), ShardTargetBytes: 1 << 20, ShardMaxBytes: 1 << 20,
+				S3Upload: true, LocalExportDisabled: true, DeleteAfterExport: true,
+			}
+			require.NoError(t, model.CreateConversationExportJob(job))
+			if failedBucket == "cancel-before-start" {
+				require.NoError(t, model.MarkConversationExportJobCancelled(job.JobId))
+			}
+			err = executeExportJob(context.Background(), job)
+			var rows []*model.ConversationLog
+			require.NoError(t, model.LOG_DB.Find(&rows).Error)
+			var logs []*model.ConversationS3UploadLog
+			require.NoError(t, model.LOG_DB.Find(&logs).Error)
+			if failedBucket == "" {
+				require.NoError(t, err)
+				assert.Empty(t, rows)
+				assert.NoDirExists(t, job.OutputDirectory)
+				require.Len(t, bodies["primary"], 2)
+				assert.Equal(t, bodies["primary"], bodies["secondary"])
+				require.Len(t, logs, 4)
+				for _, log := range logs {
+					assert.Equal(t, model.ConversationS3UploadStatusSucceeded, log.Status)
+				}
+			} else {
+				require.Error(t, err)
+				if strings.HasPrefix(failedBucket, "cancel-") {
+					require.ErrorIs(t, err, context.Canceled)
+				} else {
+					assert.Contains(t, err.Error(), failedBucket)
+				}
+				require.Len(t, rows, 2)
+				for _, row := range rows {
+					assert.Zero(t, row.ExportedAt)
+					assert.Empty(t, row.ExportBatchId)
+				}
+				if failedBucket == "cancel-before-start" {
+					assert.Empty(t, logs)
+					assert.Empty(t, bodies)
+					assert.NoDirExists(t, job.OutputDirectory)
+					return
+				}
+				assert.FileExists(t, filepath.Join(job.OutputDirectory, "manifest.json"))
+				shards, err := filepath.Glob(filepath.Join(job.OutputDirectory, "*.jsonl.gz"))
+				require.NoError(t, err)
+				assert.Len(t, shards, 2)
+				// Simulate a process restart before the worker finalizes its status.
+				// Startup must mark the orphan failed without reclaiming S3 output.
+				CleanupOrphanedExportJobs()
+				fresh, err := model.GetConversationExportJobByJobID(job.JobId)
+				require.NoError(t, err)
+				assert.Equal(t, model.ConversationExportJobStatusFailed, fresh.Status)
+				assert.Equal(t, job.OutputDirectory, fresh.OutputDirectory)
+				assert.Equal(t, filepath.Join(job.OutputDirectory, "manifest.json"), fresh.ManifestPath)
+				for _, shard := range shards {
+					assert.FileExists(t, shard, "startup cleanup must preserve failed S3 artifacts")
+				}
+				healthy := "primary"
+				if failedBucket == healthy {
+					healthy = "secondary"
+				}
+				assert.Len(t, bodies[healthy], 2)
+				var healthySuccess int
+				for _, log := range logs {
+					assert.Equal(t, server.URL, log.Endpoint)
+					if log.Bucket == healthy && log.Status == model.ConversationS3UploadStatusSucceeded {
+						healthySuccess++
+					}
+				}
+				assert.Equal(t, 2, healthySuccess)
+			}
+		})
+	}
+}
+
+func TestConversationS3FanoutConcurrencyAndCancellation(t *testing.T) {
+	for _, cancelJob := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cancel=%v", cancelJob), func(t *testing.T) {
+			setupRotationTestDB(t)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			var active, peak atomic.Int32
+			reached := make(chan struct{})
+			release := make(chan struct{})
+			var once sync.Once
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				n := active.Add(1)
+				defer active.Add(-1)
+				for {
+					prior := peak.Load()
+					if prior >= n || peak.CompareAndSwap(prior, n) {
+						break
+					}
+				}
+				if n == 2 {
+					once.Do(func() { close(reached) })
+				}
+				select {
+				case <-release:
+				case <-r.Context().Done():
+				}
+				w.Header().Set("ETag", "test")
+			}))
+			defer server.Close()
+			defer close(release)
+			setting := conversation_log_setting.S3Setting{
+				Enabled: true, Endpoint: server.URL, Region: "test", Bucket: "primary", AccessKey: "ak", SecretKey: "sk", UploadConcurrency: 2,
+				AdditionalTargets: []conversation_log_setting.S3TargetSetting{
+					{Enabled: true, Endpoint: server.URL, Region: "test", Bucket: "secondary", AccessKey: "ak", SecretKey: "sk"},
+				},
+			}
+			job := newRotationTestJob(t.TempDir())
+			uploader, err := newConversationExportS3Fanout(ctx, job, setting)
+			require.NoError(t, err)
+			defer uploader.CancelAndWait()
+			// Both the primary and additional destinations are immutable snapshots.
+			setting.Bucket = "changed"
+			setting.AdditionalTargets[0].Bucket = "changed"
+			for i := 1; i <= 4; i++ {
+				require.NoError(t, os.WriteFile(filepath.Join(job.OutputDirectory, fmt.Sprintf("shard-%d.gz", i)), []byte("payload"), 0600))
+			}
+			done := make(chan error, 1)
+			go func() {
+				for i := 1; i <= 4; i++ {
+					if err := uploader.SubmitShard(ctx, TopManifestShard{Index: i, File: fmt.Sprintf("shard-%d.gz", i)}); err != nil {
+						done <- err
+						return
+					}
+				}
+				done <- uploader.Wait(ctx)
+			}()
+			select {
+			case <-reached:
+			case <-time.After(5 * time.Second):
+				t.Fatal("uploads did not reach configured concurrency")
+			}
+			if cancelJob {
+				cancel()
+			} else {
+				// Release every request without relying on sleeps or throughput timing.
+				for range 8 {
+					release <- struct{}{}
+				}
+			}
+			select {
+			case err := <-done:
+				if cancelJob {
+					require.Error(t, err)
+					assert.True(t, errors.Is(err, context.Canceled))
+				} else {
+					require.NoError(t, err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("fanout did not finish")
+			}
+			assert.LessOrEqual(t, peak.Load(), int32(2))
+			var logs []*model.ConversationS3UploadLog
+			require.NoError(t, model.LOG_DB.Find(&logs).Error)
+			if !cancelJob {
+				require.Len(t, logs, 8)
+			}
+			for _, log := range logs {
+				assert.Contains(t, []string{"primary", "secondary"}, log.Bucket)
+			}
+		})
+	}
+}
+
+func TestConversationS3FanoutRotationFailureDoesNotBlockHealthyDestination(t *testing.T) {
+	setupRotationTestDB(t)
+	var puts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			http.Error(w, "rotation scan unavailable", 503)
+			return
+		}
+		puts.Add(1)
+		w.Header().Set("ETag", "test")
+	}))
+	defer server.Close()
+	job := newRotationTestJob(t.TempDir())
+	require.NoError(t, os.WriteFile(filepath.Join(job.OutputDirectory, "shard.gz"), []byte("payload"), 0600))
+	uploader, err := newConversationExportS3Fanout(context.Background(), job, conversation_log_setting.S3Setting{
+		Enabled: true, Endpoint: server.URL, Region: "test", Bucket: "primary", AccessKey: "ak", SecretKey: "sk", RotationEnabled: true,
+		AdditionalTargets: []conversation_log_setting.S3TargetSetting{
+			{Enabled: true, Endpoint: server.URL, Region: "test", Bucket: "secondary", AccessKey: "ak", SecretKey: "sk"},
+		},
+	})
+	require.NoError(t, err)
+	defer uploader.CancelAndWait()
+	require.NoError(t, uploader.SubmitShard(context.Background(), TopManifestShard{Index: 1, File: "shard.gz"}))
+	require.ErrorContains(t, uploader.Wait(context.Background()), "primary")
+	assert.Equal(t, int32(1), puts.Load())
 }

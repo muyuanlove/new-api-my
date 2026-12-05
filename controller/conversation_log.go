@@ -242,6 +242,12 @@ func UpdateConversationLogSettings(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	if req.S3 != nil {
+		if err := conversation_log_setting.ValidateS3Setting(*req.S3); err != nil {
+			common.ApiError(c, err)
+			return
+		}
+	}
 	if req.CaptureEnabled != nil {
 		if err := model.UpdateOption("conversation_log_setting.capture_enabled", strconv.FormatBool(*req.CaptureEnabled)); err != nil {
 			common.ApiError(c, err)

@@ -3,6 +3,8 @@ package conversation_log_setting
 import (
 	"testing"
 
+	"github.com/QuantumNous/new-api/common"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -152,4 +154,102 @@ func TestGetSettingClampsExportCompressionAndAsyncWrite(t *testing.T) {
 	minWriteBytes, maxWriteBytes := WriteMemoryBytesBounds()
 	require.EqualValues(t, 1<<20, minWriteBytes)
 	require.EqualValues(t, 4<<30, maxWriteBytes)
+}
+
+func TestS3SettingsValidationAndLegacySnapshots(t *testing.T) {
+	var legacy S3Setting
+	require.NoError(t, common.Unmarshal([]byte(`{"enabled":true,"endpoint":"https://s3.example.test","region":"test","bucket":"primary","access_key":"ak","secret_key":"sk"}`), &legacy))
+	require.Len(t, legacy.Destinations(), 1)
+	replica := S3TargetSetting{Enabled: true, Endpoint: legacy.Endpoint, Region: legacy.Region, Bucket: "replica", AccessKey: "ak", SecretKey: "sk"}
+	for _, tc := range []struct {
+		name      string
+		change    func(*S3Setting)
+		wantError string
+	}{
+		{"disabled draft", func(s *S3Setting) { s.AdditionalTargets = []S3TargetSetting{{Name: "draft"}} }, ""},
+		{"required replica credentials", func(s *S3Setting) {
+			replica := replica
+			replica.SecretKey = ""
+			s.AdditionalTargets = []S3TargetSetting{replica}
+		}, "secret_key"},
+		{"required even with master off", func(s *S3Setting) {
+			s.Enabled = false
+			replica := replica
+			replica.Endpoint = ""
+			s.AdditionalTargets = []S3TargetSetting{replica}
+		}, "endpoint"},
+		{"duplicate normalized destination", func(s *S3Setting) {
+			replica := replica
+			replica.Bucket = s.Bucket
+			replica.Endpoint = "https://S3.EXAMPLE.TEST:443/"
+			replica.Prefix = "/a/../"
+			s.AdditionalTargets = []S3TargetSetting{replica}
+		}, "duplicates"},
+		{"distinct prefix", func(s *S3Setting) {
+			replica := replica
+			replica.Bucket = s.Bucket
+			replica.Prefix = "other"
+			s.AdditionalTargets = []S3TargetSetting{replica}
+		}, ""},
+		{"overlapping rotation directories", func(s *S3Setting) {
+			s.Prefix, s.RotationEnabled = "exports/backup", true
+			replica := replica
+			replica.Bucket, replica.Prefix, replica.RotationEnabled = s.Bucket, "exports/backup-2", true
+			s.AdditionalTargets = []S3TargetSetting{replica}
+		}, "overlaps"},
+		{"overlapping rotation reverse order", func(s *S3Setting) {
+			s.Prefix, s.RotationEnabled = "exports/backup-3", true
+			replica := replica
+			replica.Bucket, replica.Prefix, replica.RotationEnabled = s.Bucket, "exports/backup", true
+			s.AdditionalTargets = []S3TargetSetting{replica}
+		}, "overlaps"},
+		{"distinct rotation namespaces", func(s *S3Setting) {
+			s.Prefix, s.RotationEnabled = "backup", true
+			replica := replica
+			replica.Bucket, replica.Prefix, replica.RotationEnabled = s.Bucket, "backup-mirror", true
+			s.AdditionalTargets = []S3TargetSetting{replica}
+		}, ""},
+		{"independent buckets can use overlapping prefixes", func(s *S3Setting) {
+			s.Prefix, s.RotationEnabled = "backup", true
+			replica := replica
+			replica.Prefix, replica.RotationEnabled = "backup-2", true
+			s.AdditionalTargets = []S3TargetSetting{replica}
+		}, ""},
+		{"too many drafts", func(s *S3Setting) { s.AdditionalTargets = make([]S3TargetSetting, 8) }, "at most 7"},
+		{"max drafts", func(s *S3Setting) { s.AdditionalTargets = make([]S3TargetSetting, 7) }, ""},
+		{"bad target rotation", func(s *S3Setting) {
+			replica := replica
+			replica.RotationMaxObjects = -1
+			s.AdditionalTargets = []S3TargetSetting{replica}
+		}, "rotation_max_objects"},
+		{"bad endpoint", func(s *S3Setting) {
+			replica := replica
+			replica.Endpoint = "file:///tmp/test"
+			s.AdditionalTargets = []S3TargetSetting{replica}
+		}, "endpoint"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setting := legacy
+			tc.change(&setting)
+			raw, err := common.Marshal(setting)
+			require.NoError(t, err)
+			decoded := legacy
+			err = common.Unmarshal(raw, &decoded)
+			if tc.wantError != "" {
+				require.ErrorContains(t, err, tc.wantError)
+				assert.Equal(t, legacy, decoded, "failed decode must not partially mutate live settings")
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+	previous := conversationLogSetting
+	t.Cleanup(func() { conversationLogSetting = previous })
+	conversationLogSetting.S3 = legacy
+	conversationLogSetting.S3.AdditionalTargets = []S3TargetSetting{replica}
+	snapshot := GetSetting().S3
+	conversationLogSetting.S3.AdditionalTargets[0].Bucket = "changed"
+	assert.Equal(t, "replica", snapshot.AdditionalTargets[0].Bucket)
+	snapshot.Enabled = false
+	assert.Empty(t, snapshot.Destinations(), "master disables every destination")
 }

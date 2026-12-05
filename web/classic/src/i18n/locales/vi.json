@@ -4505,6 +4505,17 @@
     "下载失败": "Tải xuống thất bại",
     "总进度": "Tiến độ tổng",
     "条记录": "bản ghi",
-    "原始": "Gốc"
+    "原始": "Gốc",
+    "S3 primary target and global settings": "Đích S3 chính và cài đặt chung",
+    "Additional S3 targets": "Các đích S3 bổ sung",
+    "Additional S3 target {{number}}": "Đích S3 bổ sung {{number}}",
+    "Target name": "Tên đích",
+    "Enable target": "Bật đích này",
+    "Remove this additional S3 target?": "Xóa đích S3 bổ sung này?",
+    "Existing remote objects will not be deleted. Save settings to apply.": "Các đối tượng từ xa hiện có sẽ không bị xóa. Lưu cài đặt để áp dụng.",
+    "Configure up to 7 additional targets (8 total). Upload concurrency and local cleanup are shared.": "Cấu hình tối đa 7 đích bổ sung (tổng cộng 8). Số luồng tải lên và chính sách dọn dẹp cục bộ được dùng chung.",
+    "Turning off S3 upload disables all targets.": "Tắt tải lên S3 sẽ vô hiệu hóa tất cả các đích.",
+    "Local files are deleted only after every enabled target succeeds. Any target failure fails the upload and keeps local files.": "Chỉ xóa tệp cục bộ sau khi mọi đích được bật đều thành công. Nếu bất kỳ đích nào thất bại, toàn bộ lần tải lên thất bại và tệp cục bộ được giữ lại.",
+    "Add S3 target": "Thêm đích S3"
   }
 }

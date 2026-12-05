@@ -129,26 +129,19 @@ func uploadConversationExportArtifactsToS3(ctx context.Context, job *model.Conve
 	if job == nil {
 		return fmt.Errorf("missing export job")
 	}
-	setting := normalizeConversationS3Setting(conversation_log_setting.GetSetting().S3)
-	if err := validateConversationS3Setting(setting); err != nil {
+	uploader, err := newConversationExportS3Fanout(ctx, job, conversation_log_setting.GetSetting().S3)
+	if err != nil {
 		return err
 	}
-	if setting.RotationEnabled {
-		return uploadConversationExportShardsRotating(ctx, job, shards, setting)
+	defer uploader.CancelAndWait()
+	for i, shard := range shards {
+		// Legacy callers only supplied filenames, not indexes.
+		shard.Index = i + 1
+		if err := uploader.SubmitShard(ctx, shard); err != nil {
+			return err
+		}
 	}
-	targets := buildConversationExportS3ShardTargets(setting.Prefix, job, shards)
-	if len(targets) == 0 {
-		return nil
-	}
-
-	tasks := make([]conversationS3UploadTask, 0, len(targets))
-	for i, target := range targets {
-		tasks = append(tasks, conversationS3UploadTask{
-			Target:   target,
-			Progress: fmt.Sprintf("uploading S3 object %d/%d: %s", i+1, len(targets), target.FileName),
-		})
-	}
-	return uploadConversationExportS3Tasks(ctx, job, setting, tasks)
+	return uploader.Wait(ctx)
 }
 
 func buildConversationExportS3ShardTargets(prefix string, job *model.ConversationExportJob, shards []TopManifestShard) []s3UploadTarget {
@@ -180,13 +173,13 @@ func uploadConversationExportS3Tasks(ctx context.Context, job *model.Conversatio
 	return queue.Wait()
 }
 
-func newConversationS3UploadTaskQueue(ctx context.Context, job *model.ConversationExportJob, setting conversation_log_setting.S3Setting, client *http.Client) *conversationS3UploadTaskQueue {
+func newConversationS3UploadTaskQueue(ctx context.Context, job *model.ConversationExportJob, setting conversation_log_setting.S3Setting, client *http.Client, limiters ...chan struct{}) *conversationS3UploadTaskQueue {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	concurrency := setting.UploadConcurrency
 	if concurrency <= 0 {
-		concurrency = conversation_log_setting.GetSetting().S3.UploadConcurrency
+		concurrency = 4
 	}
 	minConcurrency, maxConcurrency := conversation_log_setting.S3UploadConcurrencyBounds()
 	if concurrency < minConcurrency {
@@ -209,6 +202,10 @@ func newConversationS3UploadTaskQueue(ctx context.Context, job *model.Conversati
 		client:  client,
 	}
 
+	var limiter chan struct{}
+	if len(limiters) > 0 {
+		limiter = limiters[0]
+	}
 	for i := 0; i < concurrency; i++ {
 		queue.wg.Add(1)
 		go func() {
@@ -223,7 +220,19 @@ func newConversationS3UploadTaskQueue(ctx context.Context, job *model.Conversati
 						"progress": task.Progress,
 					})
 				}
-				if err := uploadConversationExportArtifactToS3(queue.ctx, client, job, setting, task.Target); err != nil {
+				if limiter != nil {
+					select {
+					case limiter <- struct{}{}:
+					case <-queue.ctx.Done():
+						queue.setErr(queue.ctx.Err())
+						return
+					}
+				}
+				err := uploadConversationExportArtifactToS3(queue.ctx, client, job, setting, task.Target)
+				if limiter != nil {
+					<-limiter
+				}
+				if err != nil {
 					queue.setErr(err)
 					return
 				}
@@ -307,7 +316,7 @@ func (q *conversationS3UploadTaskQueue) setErr(err error) {
 	q.errMu.Unlock()
 }
 
-func newConversationExportS3ShardUploadPipeline(ctx context.Context, job *model.ConversationExportJob, setting conversation_log_setting.S3Setting) (*conversationExportS3ShardUploadPipeline, error) {
+func newConversationExportS3ShardUploadPipeline(ctx context.Context, job *model.ConversationExportJob, setting conversation_log_setting.S3Setting, limiters ...chan struct{}) (*conversationExportS3ShardUploadPipeline, error) {
 	if job == nil {
 		return nil, fmt.Errorf("missing export job")
 	}
@@ -321,7 +330,7 @@ func newConversationExportS3ShardUploadPipeline(ctx context.Context, job *model.
 		return nil, err
 	}
 	return &conversationExportS3ShardUploadPipeline{
-		queue:     newConversationS3UploadTaskQueue(ctx, job, setting, client),
+		queue:     newConversationS3UploadTaskQueue(ctx, job, setting, client, limiters...),
 		planner:   planner,
 		nextIndex: 1,
 		pending:   make(map[int]TopManifestShard),
@@ -475,22 +484,8 @@ func validateConversationS3Setting(setting conversation_log_setting.S3Setting) e
 	if !setting.Enabled {
 		return fmt.Errorf("s3 upload requested but S3 is not enabled")
 	}
-	if strings.TrimSpace(setting.Endpoint) == "" {
-		return fmt.Errorf("s3 endpoint is empty")
-	}
-	if strings.TrimSpace(setting.Region) == "" {
-		return fmt.Errorf("s3 region is empty")
-	}
-	if strings.TrimSpace(setting.Bucket) == "" {
-		return fmt.Errorf("s3 bucket is empty")
-	}
-	if strings.TrimSpace(setting.AccessKey) == "" {
-		return fmt.Errorf("s3 access_key is empty")
-	}
-	if strings.TrimSpace(setting.SecretKey) == "" {
-		return fmt.Errorf("s3 secret_key is empty")
-	}
-	return nil
+	setting.AdditionalTargets = nil
+	return conversation_log_setting.ValidateS3Setting(setting)
 }
 
 func TestConversationS3Connection(ctx context.Context, setting conversation_log_setting.S3Setting) (ConversationS3ConnectionTestResult, error) {

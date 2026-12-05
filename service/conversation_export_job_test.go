@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"compress/gzip"
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -21,6 +22,8 @@ import (
 
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/require"
+	"gorm.io/driver/mysql"
+	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 )
 
@@ -1110,12 +1113,48 @@ func TestExportJobLimitRecordsChunksBacklog(t *testing.T) {
 func setupConversationExportJobTestDB(t *testing.T) {
 	t.Helper()
 	previous := model.LOG_DB
-	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "conversation-export-job.db")), &gorm.Config{})
+	mainType, logType := common.MainDatabaseType(), common.LogDatabaseType()
+	dialect := common.DatabaseTypeSQLite
+	var dialector gorm.Dialector = sqlite.Open(filepath.Join(t.TempDir(), "conversation-export-job.db"))
+	switch os.Getenv("TEST_CONVERSATION_DB_DIALECT") {
+	case "mysql":
+		require.NotEmpty(t, os.Getenv("TEST_MYSQL_DSN"))
+		dialect = common.DatabaseTypeMySQL
+		dialector = mysql.Open(os.Getenv("TEST_MYSQL_DSN"))
+	case "postgres":
+		require.NotEmpty(t, os.Getenv("TEST_POSTGRES_DSN"))
+		dialect = common.DatabaseTypePostgreSQL
+		dialector = postgres.Open(os.Getenv("TEST_POSTGRES_DSN"))
+	case "", "sqlite":
+	default:
+		t.Fatal("unsupported TEST_CONVERSATION_DB_DIALECT")
+	}
+	db, err := gorm.Open(dialector, &gorm.Config{})
 	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	// Each test owns a private database/schema and one connection. Never touch
+	// existing tables in the explicitly configured integration-test server.
+	sqlDB.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	schema := fmt.Sprintf("conversation_export_%d", time.Now().UnixNano())
+	switch dialect {
+	case common.DatabaseTypeMySQL:
+		require.NoError(t, db.Exec("CREATE DATABASE "+schema+" CHARACTER SET utf8mb4").Error)
+		t.Cleanup(func() { require.NoError(t, db.Exec("DROP DATABASE "+schema).Error) })
+		_, err = sqlDB.Exec("USE " + schema)
+		require.NoError(t, err)
+	case common.DatabaseTypePostgreSQL:
+		require.NoError(t, db.Exec("CREATE SCHEMA "+schema).Error)
+		t.Cleanup(func() { require.NoError(t, db.Exec("DROP SCHEMA "+schema+" CASCADE").Error) })
+		require.NoError(t, db.Exec("SET search_path TO "+schema).Error)
+	}
 	require.NoError(t, db.AutoMigrate(&model.ConversationLog{}, &model.ConversationExportJob{}, &model.ConversationS3UploadLog{}))
 	model.LOG_DB = db
+	common.SetDatabaseTypes(mainType, dialect)
 	t.Cleanup(func() {
 		model.LOG_DB = previous
+		common.SetDatabaseTypes(mainType, logType)
 	})
 }
 

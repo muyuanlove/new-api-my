@@ -4160,6 +4160,17 @@
     "全站": "Site-wide",
     "我的": "Mine",
     "基于近期流量的模型可用性": "Model availability from recent traffic",
-    "实时监控模型可用性与成功率，结合今日用量洞察服务健康度": "Live model availability and success rates, with today’s usage insights"
+    "实时监控模型可用性与成功率，结合今日用量洞察服务健康度": "Live model availability and success rates, with today’s usage insights",
+    "S3 primary target and global settings": "S3 primary target and global settings",
+    "Additional S3 targets": "Additional S3 targets",
+    "Additional S3 target {{number}}": "Additional S3 target {{number}}",
+    "Target name": "Target name",
+    "Enable target": "Enable target",
+    "Remove this additional S3 target?": "Remove this additional S3 target?",
+    "Existing remote objects will not be deleted. Save settings to apply.": "Existing remote objects will not be deleted. Save settings to apply.",
+    "Configure up to 7 additional targets (8 total). Upload concurrency and local cleanup are shared.": "Configure up to 7 additional targets (8 total). Upload concurrency and local cleanup are shared.",
+    "Turning off S3 upload disables all targets.": "Turning off S3 upload disables all targets.",
+    "Local files are deleted only after every enabled target succeeds. Any target failure fails the upload and keeps local files.": "Local files are deleted only after every enabled target succeeds. Any target failure fails the upload and keeps local files.",
+    "Add S3 target": "Add S3 target"
   }
 }

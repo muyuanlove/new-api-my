@@ -3948,6 +3948,17 @@
     "下载失败": "ダウンロードに失敗しました",
     "总进度": "全体の進捗",
     "条记录": "件のレコード",
-    "原始": "元データ"
+    "原始": "元データ",
+    "S3 primary target and global settings": "S3 メインターゲットと全体設定",
+    "Additional S3 targets": "追加の S3 ターゲット",
+    "Additional S3 target {{number}}": "追加の S3 ターゲット {{number}}",
+    "Target name": "ターゲット名",
+    "Enable target": "このターゲットを有効化",
+    "Remove this additional S3 target?": "この追加 S3 ターゲットを削除しますか？",
+    "Existing remote objects will not be deleted. Save settings to apply.": "既存のリモートオブジェクトは削除されません。設定を保存すると適用されます。",
+    "Configure up to 7 additional targets (8 total). Upload concurrency and local cleanup are shared.": "追加ターゲットは最大 7 個（合計 8 個）です。アップロード並列数とローカル削除設定は共通です。",
+    "Turning off S3 upload disables all targets.": "S3 アップロードをオフにすると、すべてのターゲットへのアップロードが停止します。",
+    "Local files are deleted only after every enabled target succeeds. Any target failure fails the upload and keeps local files.": "有効なすべてのターゲットへのアップロードが成功した場合のみローカルファイルを削除します。いずれかが失敗すると全体が失敗となり、ローカルファイルを保持します。",
+    "Add S3 target": "S3 ターゲットを追加"
   }
 }

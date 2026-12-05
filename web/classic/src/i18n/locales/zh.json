@@ -2683,6 +2683,17 @@
     "要求强信号": "要求强信号",
     "要求命中难以伪造的强信号（Claude Code system prompt 或完整 x-stainless-* 请求头）。强烈建议开启，可拦截仅靠伪造请求头的冒充。": "要求命中难以伪造的强信号（Claude Code system prompt 或完整 x-stainless-* 请求头）。强烈建议开启，可拦截仅靠伪造请求头的冒充。",
     "识别打分阈值": "识别打分阈值",
-    "认定为 Claude Code 所需的加权总分（默认 4，范围 1-13），越高越严格。信号分值：system prompt +4、x-stainless 全套 +3、合法 anthropic-beta +2、metadata.user_id +2、UA +1、x-app +1。": "认定为 Claude Code 所需的加权总分（默认 4，范围 1-13），越高越严格。信号分值：system prompt +4、x-stainless 全套 +3、合法 anthropic-beta +2、metadata.user_id +2、UA +1、x-app +1。"
+    "认定为 Claude Code 所需的加权总分（默认 4，范围 1-13），越高越严格。信号分值：system prompt +4、x-stainless 全套 +3、合法 anthropic-beta +2、metadata.user_id +2、UA +1、x-app +1。": "认定为 Claude Code 所需的加权总分（默认 4，范围 1-13），越高越严格。信号分值：system prompt +4、x-stainless 全套 +3、合法 anthropic-beta +2、metadata.user_id +2、UA +1、x-app +1。",
+    "S3 primary target and global settings": "S3 主桶与全局设置",
+    "Additional S3 targets": "附加 S3 桶",
+    "Additional S3 target {{number}}": "附加 S3 桶 {{number}}",
+    "Target name": "桶配置名称",
+    "Enable target": "启用此桶",
+    "Remove this additional S3 target?": "删除此附加 S3 桶配置？",
+    "Existing remote objects will not be deleted. Save settings to apply.": "不会删除已有远程对象。保存设置后生效。",
+    "Configure up to 7 additional targets (8 total). Upload concurrency and local cleanup are shared.": "最多配置 7 个附加桶（共 8 个）。上传并发数和本地清理策略共用。",
+    "Turning off S3 upload disables all targets.": "关闭 S3 上传总开关后，所有桶均不上传。",
+    "Local files are deleted only after every enabled target succeeds. Any target failure fails the upload and keeps local files.": "只有所有已启用桶都上传成功后才清理本地文件；任一桶失败则整体上传失败，并保留本地文件。",
+    "Add S3 target": "添加 S3 桶"
   }
 }

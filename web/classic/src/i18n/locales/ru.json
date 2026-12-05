@@ -3999,6 +3999,17 @@
     "下载失败": "Ошибка скачивания",
     "总进度": "Общий прогресс",
     "条记录": "записей",
-    "原始": "Исходный"
+    "原始": "Исходный",
+    "S3 primary target and global settings": "Основная цель S3 и общие настройки",
+    "Additional S3 targets": "Дополнительные цели S3",
+    "Additional S3 target {{number}}": "Дополнительная цель S3 {{number}}",
+    "Target name": "Название цели",
+    "Enable target": "Включить эту цель",
+    "Remove this additional S3 target?": "Удалить эту дополнительную цель S3?",
+    "Existing remote objects will not be deleted. Save settings to apply.": "Существующие удалённые объекты не будут удалены. Сохраните настройки для применения.",
+    "Configure up to 7 additional targets (8 total). Upload concurrency and local cleanup are shared.": "Можно добавить до 7 целей (всего 8). Параллельность загрузки и локальная очистка общие.",
+    "Turning off S3 upload disables all targets.": "Отключение загрузки S3 отключает все цели.",
+    "Local files are deleted only after every enabled target succeeds. Any target failure fails the upload and keeps local files.": "Локальные файлы удаляются только после успешной загрузки во все включённые цели. Сбой любой цели означает сбой загрузки с сохранением локальных файлов.",
+    "Add S3 target": "Добавить цель S3"
   }
 }
