@@ -1139,7 +1139,8 @@ func TestConversationLogCapacityAdmissionDoesNotWaitForDatabase(t *testing.T) {
 		t.Fatal("relay admission waited for the blocked statistics query")
 	}
 	require.NoError(t, conn.Close())
-	status := waitConversationLogCapacityStatus(t)
+	status := BuildConversationLogCapacityStatusForManagement(context.Background(), conversation_log_setting.GetSetting())
+	require.True(t, status.Available, "management must return the refreshed observation without polling")
 	assert.Zero(t, status.StorageBytes)
 	assert.False(t, status.CapturePaused)
 	var count int64

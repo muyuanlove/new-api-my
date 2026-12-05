@@ -127,15 +127,25 @@ type ConversationLogCapacityStatus struct {
 }
 
 func BuildConversationLogCapacityStatus(setting conversation_log_setting.ConversationLogSetting) ConversationLogCapacityStatus {
+	// Relay/write admission stays entirely local and nonblocking.
+	return buildConversationLogCapacityStatus(setting, model.GetConversationLogCapacitySnapshot)
+}
+
+// BuildConversationLogCapacityStatusForManagement waits only on management
+// requests, so the first summary need not report a healthy store as unavailable.
+func BuildConversationLogCapacityStatusForManagement(ctx context.Context, setting conversation_log_setting.ConversationLogSetting) ConversationLogCapacityStatus {
+	return buildConversationLogCapacityStatus(setting, func() (int64, bool) {
+		return model.WaitForConversationLogCapacitySnapshot(ctx)
+	})
+}
+
+func buildConversationLogCapacityStatus(setting conversation_log_setting.ConversationLogSetting, snapshot func() (int64, bool)) ConversationLogCapacityStatus {
 	status := ConversationLogCapacityStatus{Available: true}
 	if setting.MaxStorageGB <= 0 {
 		return status
 	}
 	status.MaxBytes = int64(setting.MaxStorageGB) << 30
-	// Admission uses only a local snapshot, never synchronous SQL/Redis. An
-	// absent, stale or failed observation pauses capture while one bounded
-	// background refresh runs; normal relay traffic continues unaffected.
-	status.StorageBytes, status.Available = model.GetConversationLogCapacitySnapshot()
+	status.StorageBytes, status.Available = snapshot()
 	status.CapturePaused = !status.Available || status.StorageBytes >= status.MaxBytes
 	return status
 }

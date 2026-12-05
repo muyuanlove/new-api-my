@@ -45,7 +45,7 @@ func GetConversationLogSummary(c *gin.Context) {
 		"summary":                     summary,
 		"settings":                    setting,
 		"disk_space":                  service.BuildConversationLogDiskSpaceStatus(setting),
-		"capacity":                    service.BuildConversationLogCapacityStatus(setting),
+		"capacity":                    service.BuildConversationLogCapacityStatusForManagement(c.Request.Context(), setting),
 		"export_batch_recommendation": service.BuildConversationExportBatchRecommendation(summary),
 		"export_batch_size_bounds": gin.H{
 			"min": minBatch,

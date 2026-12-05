@@ -3,8 +3,10 @@ package model
 import (
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -119,6 +121,170 @@ func TestConversationLogCapacitySnapshotErrorAndTimeout(t *testing.T) {
 			bytes, available := cache.snapshot(time.Now(), time.Minute, load)
 			require.True(t, available)
 			assert.EqualValues(t, 7, bytes)
+		})
+	}
+}
+
+// Management callers may wait for the same refresh that admission starts, but
+// must not make admission wait or bypass freshness and failure protections.
+func TestConversationLogCapacityManagementWait(t *testing.T) {
+	for _, expired := range []bool{false, true} {
+		name := "cold"
+		if expired {
+			name = "expired"
+		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var cache conversationLogCapacitySnapshotCache
+				if expired {
+					cache.storageBytes = 9
+					cache.sampledAt = time.Now().Add(-10 * time.Second)
+				}
+				release := make(chan struct{})
+				var calls atomic.Int32
+				load := func(ctx context.Context) (int64, error) {
+					calls.Add(1)
+					select {
+					case <-release:
+						return 123, nil
+					case <-ctx.Done():
+						return 0, ctx.Err()
+					}
+				}
+				type result struct {
+					bytes     int64
+					available bool
+				}
+				results := make(chan result, 4)
+				var waiters sync.WaitGroup
+				for range 4 {
+					waiters.Go(func() {
+						bytes, available := cache.waitSnapshot(context.Background(), 10*time.Second, load)
+						results <- result{bytes, available}
+					})
+				}
+				synctest.Wait()
+				assert.Empty(t, results, "management must await the first fresh observation")
+				assert.EqualValues(t, 1, calls.Load(), "concurrent waiters share one query")
+				_, available := cache.snapshot(time.Now(), 10*time.Second, load)
+				assert.False(t, available, "admission returns fail closed while SQL is blocked")
+				close(release)
+				waiters.Wait()
+				close(results)
+				for got := range results {
+					assert.Equal(t, result{123, true}, got)
+				}
+				bytes, available := cache.waitSnapshot(context.Background(), 10*time.Second, load)
+				assert.True(t, available)
+				assert.EqualValues(t, 123, bytes)
+				assert.EqualValues(t, 1, calls.Load(), "fresh snapshot needs no SQL")
+			})
+		})
+	}
+}
+
+func TestConversationLogCapacityManagementFailureBackoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var cache conversationLogCapacitySnapshotCache
+		var calls atomic.Int32
+		load := func(context.Context) (int64, error) { calls.Add(1); return 999, errors.New("statistics unavailable") }
+		_, available := cache.waitSnapshot(context.Background(), 10*time.Second, load)
+		assert.False(t, available)
+		synctest.Wait()
+		_, available = cache.waitSnapshot(context.Background(), 10*time.Second, load)
+		assert.False(t, available)
+		assert.EqualValues(t, 1, calls.Load(), "management cannot bypass failure backoff")
+		time.Sleep(time.Second)
+		bytes, available := cache.waitSnapshot(context.Background(), 10*time.Second, func(context.Context) (int64, error) { calls.Add(1); return 7, nil })
+		assert.True(t, available, "expired backoff allows recovery")
+		assert.EqualValues(t, 7, bytes)
+		assert.EqualValues(t, 2, calls.Load())
+	})
+}
+
+func TestConversationLogCapacityManagementCancellation(t *testing.T) {
+	for _, cause := range []string{"canceled", "request-deadline", "wait-bound"} {
+		t.Run(cause, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var cache conversationLogCapacitySnapshotCache
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				if cause == "request-deadline" {
+					var deadlineCancel context.CancelFunc
+					ctx, deadlineCancel = context.WithTimeout(ctx, 50*time.Millisecond)
+					defer deadlineCancel()
+				}
+				release := make(chan struct{})
+				var calls atomic.Int32
+				// Deliberately ignore the query deadline until released: the waiter must
+				// still be bounded even when a driver doesn't promptly honor context.
+				load := func(context.Context) (int64, error) { calls.Add(1); <-release; return 42, nil }
+				result := make(chan bool, 1)
+				start := time.Now()
+				go func() { _, available := cache.waitSnapshot(ctx, 10*time.Second, load); result <- available }()
+				synctest.Wait()
+				assert.Empty(t, result)
+				if cause == "canceled" {
+					cancel()
+				}
+				assert.False(t, <-result)
+				synctest.Wait() // Settle both independently bounded contexts before releasing SQL.
+				if cause == "request-deadline" {
+					assert.Equal(t, 50*time.Millisecond, time.Since(start))
+				}
+				if cause == "wait-bound" {
+					assert.Equal(t, 2*time.Second, time.Since(start))
+				}
+				_, available := cache.snapshot(time.Now(), 10*time.Second, load)
+				assert.False(t, available, "abandoned waiter must not open admission")
+				assert.EqualValues(t, 1, calls.Load(), "canceling one waiter must not start another refresh")
+				close(release)
+				synctest.Wait()
+				// A canceled management request remains closed even if SQL later succeeds.
+				cancel()
+				_, available = cache.waitSnapshot(ctx, 10*time.Second, load)
+				assert.False(t, available)
+				_, available = cache.snapshot(time.Now(), 10*time.Second, load)
+				assert.Equal(t, cause != "wait-bound", available, "query timeout discards even a successful driver return")
+			})
+		})
+	}
+}
+
+func TestConversationLogCapacityManagementInvalidationAndTTL(t *testing.T) {
+	for _, change := range []string{"invalidation", "expired-during-query"} {
+		t.Run(change, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var cache conversationLogCapacitySnapshotCache
+				release := make(chan struct{})
+				var calls atomic.Int32
+				load := func(context.Context) (int64, error) {
+					if calls.Add(1) == 1 {
+						<-release
+						return 1, nil
+					}
+					return 200, nil
+				}
+				result := make(chan int64, 1)
+				go func() {
+					bytes, available := cache.waitSnapshot(context.Background(), time.Second, load)
+					if !available {
+						result <- -1
+						return
+					}
+					result <- bytes
+				}()
+				synctest.Wait()
+				assert.Empty(t, result)
+				if change == "invalidation" {
+					cache.invalidate()
+				} else {
+					time.Sleep(time.Second)
+				}
+				close(release)
+				assert.EqualValues(t, 200, <-result, "discard the obsolete read and join a current-generation fresh query")
+				assert.EqualValues(t, 2, calls.Load())
+			})
 		})
 	}
 }

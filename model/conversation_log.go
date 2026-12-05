@@ -143,10 +143,17 @@ func (cache *conversationLogCapacitySnapshotCache) invalidate() {
 }
 
 func (cache *conversationLogCapacitySnapshotCache) snapshot(now time.Time, ttl time.Duration, load func(context.Context) (int64, error)) (int64, bool) {
+	bytes, available, _ := cache.snapshotOrRefresh(now, ttl, load)
+	return bytes, available
+}
+
+// Return the refresh signal under the same lock as the snapshot check, so a
+// management waiter cannot miss completion or start a duplicate SQL query.
+func (cache *conversationLogCapacitySnapshotCache) snapshotOrRefresh(now time.Time, ttl time.Duration, load func(context.Context) (int64, error)) (int64, bool, <-chan struct{}) {
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
 	if !cache.sampledAt.IsZero() && now.Before(cache.sampledAt.Add(ttl)) {
-		return cache.storageBytes, true
+		return cache.storageBytes, true, nil
 	}
 	if cache.refreshDone == nil && !now.Before(cache.retryAfter) {
 		generation := cache.generation
@@ -177,23 +184,67 @@ func (cache *conversationLogCapacitySnapshotCache) snapshot(now time.Time, ttl t
 			close(done)
 		}()
 	}
-	return cache.storageBytes, false
+	return cache.storageBytes, false, cache.refreshDone
+}
+
+// waitSnapshot is the management-only counterpart to nonblocking admission.
+func (cache *conversationLogCapacitySnapshotCache) waitSnapshot(ctx context.Context, ttl time.Duration, load func(context.Context) (int64, error)) (int64, bool) {
+	// The SQL refresh has its own deadline and is shared with admission. A
+	// disconnected management client must not cancel that shared observation.
+	ctx, cancel := context.WithTimeout(ctx, conversationLogCapacityQueryTimeout)
+	defer cancel()
+	var bytes int64
+	for {
+		if ctx.Err() != nil {
+			return bytes, false
+		}
+		storageBytes, available, done := cache.snapshotOrRefresh(time.Now(), ttl, load)
+		bytes = storageBytes
+		if ctx.Err() != nil {
+			return bytes, false
+		}
+		if available || done == nil {
+			return bytes, available
+		}
+		select {
+		case <-ctx.Done():
+			return bytes, false
+		case <-done:
+			// Recheck freshness, generation and failure backoff instead of trusting
+			// a result captured before invalidation or a slow/failed query.
+		}
+	}
 }
 
 // GetConversationLogCapacitySnapshot returns only a fresh local capacity
 // observation. Missing/stale/error observations return available=false and
 // schedule at most one bounded background query; callers must fail closed.
 func GetConversationLogCapacitySnapshot() (storageBytes int64, available bool) {
+	return getConversationLogCapacitySnapshot(context.Background(), false)
+}
+
+// WaitForConversationLogCapacitySnapshot is for management summaries only. It
+// joins the admission cache's refresh for at most two seconds (or the request
+// deadline), never reads/seeds UI caches, and stays closed on failure/timeout.
+func WaitForConversationLogCapacitySnapshot(ctx context.Context) (storageBytes int64, available bool) {
+	return getConversationLogCapacitySnapshot(ctx, true)
+}
+
+func getConversationLogCapacitySnapshot(ctx context.Context, wait bool) (int64, bool) {
 	db := LOG_DB // Capture the store before launching the asynchronous reader.
 	if db == nil {
 		return 0, false
 	}
-	return conversationLogCapacityCache.snapshot(time.Now(), conversationLogStatsCacheTTL(), func(ctx context.Context) (int64, error) {
+	load := func(ctx context.Context) (int64, error) {
 		var bytes int64
 		err := db.WithContext(ctx).Model(&ConversationLog{}).
 			Select("COALESCE(SUM(storage_bytes), 0)").Scan(&bytes).Error
 		return bytes, err
-	})
+	}
+	if wait {
+		return conversationLogCapacityCache.waitSnapshot(ctx, conversationLogStatsCacheTTL(), load)
+	}
+	return conversationLogCapacityCache.snapshot(time.Now(), conversationLogStatsCacheTTL(), load)
 }
 
 type conversationLogSummaryCodec struct{}
