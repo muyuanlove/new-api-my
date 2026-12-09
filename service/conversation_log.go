@@ -235,7 +235,7 @@ func StartConversationCapture(c *gin.Context, relayInfo *relaycommon.RelayInfo) 
 		return
 	}
 	setting := conversation_log_setting.GetSetting()
-	if !setting.CaptureEnabled || !relayInfo.ChannelOtherSettings.ConversationLogEnabled || !isConversationLogRelayFormat(relayInfo.RelayFormat) {
+	if !setting.CaptureEnabled || !relayInfo.ChannelOtherSettings.ConversationLogEnabled {
 		return
 	}
 	if conversationCapturePausedByDisk(setting) || conversationCapturePausedByCapacity(setting) {
@@ -262,9 +262,12 @@ func StartConversationCapture(c *gin.Context, relayInfo *relaycommon.RelayInfo) 
 // in-flight budget and frees its buffers. Idempotent and nil-safe. Call via
 // defer right after StartConversationCapture so the budget is released on
 // every exit path (the snapshot is already taken during post-consume).
-func ReleaseConversationCapture(c *gin.Context) {
-	if capture := relaycommon.GetConversationCapture(c); capture != nil {
-		capture.Release()
+func ReleaseConversationCapture(c *gin.Context, info *relaycommon.RelayInfo) {
+	if info != nil && info.ConversationCapture != nil {
+		info.ConversationCapture.Release()
+		// Retries reuse both objects, but may select a capture-disabled channel.
+		info.ConversationCapture = nil
+		relaycommon.SetConversationCapture(c, nil)
 	}
 }
 
@@ -288,23 +291,6 @@ func conversationCapturePausedByDisk(setting conversation_log_setting.Conversati
 		))
 	}
 	return true
-}
-
-// isConversationLogRelayFormat reports whether a relay format may be captured
-// and persisted at all. Conversation logging is restricted to the two API
-// entrypoints the export pipeline keeps — the Responses API (responses) and the
-// Claude messages API (messages). OpenAI chat-completions and Gemini traffic is
-// never stored, so we skip capturing it up front to avoid spending the capture
-// budget on records that would only be dropped before the DB write. This must
-// stay in sync with conversationLogStorableKind, the write-time gate.
-func isConversationLogRelayFormat(format types.RelayFormat) bool {
-	switch format {
-	case types.RelayFormatClaude,
-		types.RelayFormatOpenAIResponses, types.RelayFormatOpenAIResponsesCompaction:
-		return true
-	default:
-		return false
-	}
 }
 
 func RecordConversationLogAfterConsume(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, summary textQuotaSummary, usage *dto.Usage, logModel string, other *model.LogOther) {
@@ -443,6 +429,11 @@ func RecordConversationLogAfterConsume(ctx *gin.Context, relayInfo *relaycommon.
 	if !(validation.Exportable && len(reconstructionReasons) == 0 && !snapshot.Truncated) {
 		log.ValidationStatus = ConversationValidationInvalid
 		log.InvalidReason = strings.Join(validation.Reasons, ",")
+	} else if !conversationDataKindExportable(conversationDataKindForRelayFormat(log.RelayFormat)) || !conversationDataKindExportable(conversationDataKindForLog(log)) {
+		// Keep captured conversations outside the export contract in storage,
+		// without counting them as pending or marking them as backed up.
+		log.ValidationStatus = ConversationValidationNonCompliant
+		log.InvalidReason = "filtered_by_data_kind"
 	} else if hijackReasons := apiHijackRecordAdmissionReasons(log, &prepared, conversation_log_setting.GetSetting().APIHijackEnforceSessionRules); len(hijackReasons) > 0 {
 		log.ValidationStatus = ConversationValidationNonCompliant
 		log.InvalidReason = strings.Join(hijackReasons, ",")
@@ -458,15 +449,6 @@ func RecordConversationLogAfterConsume(ctx *gin.Context, relayInfo *relaycommon.
 		len(log.ResponseBody) +
 		len(log.UsageJSON) +
 		len(log.InvalidReason))
-
-	// Storage is restricted to the responses/messages entrypoints the export
-	// pipeline keeps. Drop completions and unclassifiable ("mixed") traffic here
-	// so it is never persisted — capture is normally skipped for these formats by
-	// isConversationLogRelayFormat, but the final-request format can resolve to a
-	// non-storable kind even when the client format was eligible.
-	if !conversationLogStorable(log) {
-		return
-	}
 
 	recordConversationLog(ctx, log)
 }
@@ -655,6 +637,11 @@ func validateAPIRecordParsed(log *model.ConversationLog, parsed conversationAPIR
 
 	if parsed.Request != nil {
 		result.HasModel = strings.TrimSpace(asString(parsed.Request["model"])) != ""
+		// Native Gemini names the model in the route, not in the JSON body.
+		// Use the model recorded by the relay without rewriting the payload.
+		if !result.HasModel && log.RelayFormat == string(types.RelayFormatGemini) {
+			result.HasModel = strings.TrimSpace(log.ModelName) != ""
+		}
 		if !result.HasModel {
 			result.Reasons = append(result.Reasons, "request_model_missing")
 		}

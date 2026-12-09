@@ -205,8 +205,8 @@ func (f *fakeS3) writeList(w http.ResponseWriter, prefix string) {
 			b.WriteString(fmt.Sprintf(`<CommonPrefixes><Prefix>%s/</Prefix></CommonPrefixes>`, strings.Trim(cp, "/")))
 		}
 	}
-	if prefix == "" {
-		for _, cp := range f.listCommon {
+	for _, cp := range f.listCommon {
+		if strings.HasPrefix(cp, prefix) && !strings.Contains(strings.TrimPrefix(cp, prefix), "/") {
 			b.WriteString(fmt.Sprintf(`<CommonPrefixes><Prefix>%s/</Prefix></CommonPrefixes>`, cp))
 		}
 	}
@@ -288,23 +288,23 @@ func TestScanActiveRotationDirPartialHighest(t *testing.T) {
 
 func TestGetConversationS3RotationStatusReportsNextDirectory(t *testing.T) {
 	f := &fakeS3{
-		listCommon:        []string{"backup", "backup-2"},
-		shardObjectsByDir: map[string]int{"backup-2": 50},
+		listCommon:        []string{"backup", "backup/20261207/part-99-200-completed", "backup/20261208/part", "backup/20261208/part-2"},
+		shardObjectsByDir: map[string]int{"backup/20261208/part-2": 50},
 	}
 	server := httptest.NewServer(f.handler(t))
 	defer server.Close()
 
 	setting := newRotationTestSetting(server.URL, 200)
-	status, err := GetConversationS3RotationStatus(context.Background(), setting)
+	status, err := conversationS3RotationStatusAt(context.Background(), setting, rotationTestUploadTime)
 	require.NoError(t, err)
 
 	require.True(t, status.Enabled)
 	require.True(t, status.RotationEnabled)
-	require.Equal(t, "backup", status.BaseDir)
-	require.Equal(t, "backup-2", status.NextDir)
-	require.Equal(t, "backup-2/", status.NextObjectPrefix)
-	require.Equal(t, "backup-2/", status.DirectoryMarker)
-	require.Equal(t, "backup-2-200-completed/", status.CompletionMarker)
+	require.Equal(t, "backup/20261208/part", status.BaseDir)
+	require.Equal(t, "backup/20261208/part-2", status.NextDir)
+	require.Equal(t, "backup/20261208/part-2/", status.NextObjectPrefix)
+	require.Equal(t, "backup/20261208/part-2/", status.DirectoryMarker)
+	require.Equal(t, "backup/20261208/part-2-200-completed/", status.CompletionMarker)
 	require.Equal(t, 2, status.NextIndex)
 	require.Equal(t, 50, status.ObjectCount)
 	require.Equal(t, 200, status.MaxObjects)
@@ -312,7 +312,7 @@ func TestGetConversationS3RotationStatusReportsNextDirectory(t *testing.T) {
 
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	require.Contains(t, f.dirMarkerKeys, "backup-2/")
+	require.Contains(t, f.dirMarkerKeys, "backup/20261208/part-2/")
 }
 
 func TestScanActiveRotationDirSkipsLegacySubdirectoryLayout(t *testing.T) {
@@ -497,10 +497,12 @@ func TestEnsureRotationDirMarkerSkipsExistingDirectory(t *testing.T) {
 	require.Empty(t, f.dirMarkerKeys)
 }
 
+var rotationTestUploadTime = time.Date(2026, 12, 7, 16, 0, 0, 0, time.UTC)
+
 func TestUploadRotatingCreatesNextDirectoryMarkerAfterCompletedHighest(t *testing.T) {
 	setupRotationTestDB(t)
 	f := &fakeS3{
-		listCommon:        []string{"backup", "backup-9-200-completed"},
+		listCommon:        []string{"backup/20261208/part", "backup/20261208/part-9-200-completed"},
 		shardObjectsByDir: map[string]int{},
 	}
 	server := httptest.NewServer(f.handler(t))
@@ -513,13 +515,13 @@ func TestUploadRotatingCreatesNextDirectoryMarkerAfterCompletedHighest(t *testin
 	job := newRotationTestJob(dir)
 	setting := newRotationTestSetting(server.URL, 200)
 
-	err := uploadConversationExportShardsRotating(context.Background(), job, []TopManifestShard{{Index: 1, File: name}}, setting)
+	err := uploadConversationExportShardsRotating(context.Background(), job, []TopManifestShard{{Index: 1, File: name}}, setting, rotationTestUploadTime)
 	require.NoError(t, err)
 
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	require.Contains(t, f.dirMarkerKeys, "backup-10/")
-	require.Equal(t, []string{"backup-10/" + name}, f.putKeys)
+	require.Contains(t, f.dirMarkerKeys, "backup/20261208/part-10/")
+	require.Equal(t, []string{"backup/20261208/part-10/" + name}, f.putKeys)
 }
 
 func TestUploadRotatingCreatesNextDirectoryMarkerAfterFinalizingFullDir(t *testing.T) {
@@ -539,18 +541,18 @@ func TestUploadRotatingCreatesNextDirectoryMarkerAfterFinalizingFullDir(t *testi
 	job := newRotationTestJob(dir)
 	setting := newRotationTestSetting(server.URL, 2)
 
-	err := uploadConversationExportShardsRotating(context.Background(), job, shards, setting)
+	err := uploadConversationExportShardsRotating(context.Background(), job, shards, setting, rotationTestUploadTime)
 	require.NoError(t, err)
 
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	require.Contains(t, f.dirMarkerKeys, "backup/")
-	require.Contains(t, f.dirMarkerKeys, "backup-2/")
+	require.Contains(t, f.dirMarkerKeys, "backup/20261208/part/")
+	require.Contains(t, f.dirMarkerKeys, "backup/20261208/part-2/")
 	require.Equal(t, []string{
-		"backup/conversation-logs-session-auto-shard0001.jsonl.gz",
-		"backup/conversation-logs-session-auto-shard0002.jsonl.gz",
+		"backup/20261208/part/conversation-logs-session-auto-shard0001.jsonl.gz",
+		"backup/20261208/part/conversation-logs-session-auto-shard0002.jsonl.gz",
 	}, f.putKeys)
-	require.Contains(t, f.completedMarker, "backup-2-completed/")
+	require.Contains(t, f.completedMarker, "backup/20261208/part-2-completed/")
 }
 
 func TestUploadRotatingRollsOverAndMarks(t *testing.T) {
@@ -576,18 +578,18 @@ func TestUploadRotatingRollsOverAndMarks(t *testing.T) {
 	// Point the uploader's HTTP client at the test server by overriding the
 	// client factory is unnecessary — newConversationS3HTTPClient hits the URL
 	// in setting.Endpoint directly, and httptest serves plain HTTP.
-	err := uploadConversationExportShardsRotating(context.Background(), job, shards, setting)
+	err := uploadConversationExportShardsRotating(context.Background(), job, shards, setting, rotationTestUploadTime)
 	require.NoError(t, err)
 
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	require.Equal(t, []string{"backup/", "backup-2/"}, f.dirMarkerKeys)
+	require.Equal(t, []string{"backup/20261208/part/", "backup/20261208/part-2/"}, f.dirMarkerKeys)
 	require.Len(t, f.putKeys, 3)
-	require.Equal(t, "backup/conversation-logs-session-auto-shard0001.jsonl.gz", f.putKeys[0])
-	require.Equal(t, "backup/conversation-logs-session-auto-shard0002.jsonl.gz", f.putKeys[1])
-	require.Equal(t, "backup-2/conversation-logs-session-auto-shard0003.jsonl.gz", f.putKeys[2])
-	// backup filled to cap=2 -> completed marker "backup-2-completed/"
-	require.Contains(t, f.completedMarker, "backup-2-completed/")
+	require.Equal(t, "backup/20261208/part/conversation-logs-session-auto-shard0001.jsonl.gz", f.putKeys[0])
+	require.Equal(t, "backup/20261208/part/conversation-logs-session-auto-shard0002.jsonl.gz", f.putKeys[1])
+	require.Equal(t, "backup/20261208/part-2/conversation-logs-session-auto-shard0003.jsonl.gz", f.putKeys[2])
+	// backup filled to cap=2 -> completed marker "backup/20261208/part-2-completed/"
+	require.Contains(t, f.completedMarker, "backup/20261208/part-2-completed/")
 }
 
 func TestUploadRotatingUsesConfiguredUploadConcurrency(t *testing.T) {
@@ -606,14 +608,14 @@ func TestUploadRotatingUsesConfiguredUploadConcurrency(t *testing.T) {
 		name := fmt.Sprintf("conversation-logs-session-auto-shard%04d.jsonl.gz", i)
 		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte("data"), 0o644))
 		shards = append(shards, TopManifestShard{Index: i, File: name})
-		expectedKeys = append(expectedKeys, "backup/"+name)
+		expectedKeys = append(expectedKeys, "backup/20261208/part/"+name)
 	}
 
 	job := newRotationTestJob(dir)
 	setting := newRotationTestSetting(server.URL, 10)
 	setting.UploadConcurrency = 2
 
-	err := uploadConversationExportShardsRotating(context.Background(), job, shards, setting)
+	err := uploadConversationExportShardsRotating(context.Background(), job, shards, setting, rotationTestUploadTime)
 	require.NoError(t, err)
 
 	f.mu.Lock()
@@ -627,7 +629,7 @@ func TestUploadRotatingDoesNotFinalizeOnUploadFailure(t *testing.T) {
 	setupRotationTestDB(t)
 	f := &fakeS3{
 		shardObjectsByDir: map[string]int{},
-		failObjectKey:     "backup/conversation-logs-session-auto-shard0002.jsonl.gz",
+		failObjectKey:     "backup/20261208/part/conversation-logs-session-auto-shard0002.jsonl.gz",
 	}
 	server := httptest.NewServer(f.handler(t))
 	defer server.Close()
@@ -643,11 +645,11 @@ func TestUploadRotatingDoesNotFinalizeOnUploadFailure(t *testing.T) {
 	job := newRotationTestJob(dir)
 	setting := newRotationTestSetting(server.URL, 2)
 
-	err := uploadConversationExportShardsRotating(context.Background(), job, shards, setting)
+	err := uploadConversationExportShardsRotating(context.Background(), job, shards, setting, rotationTestUploadTime)
 	require.Error(t, err)
 
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	require.Empty(t, f.completedMarker)
-	require.NotContains(t, f.dirMarkerKeys, "backup-2/")
+	require.NotContains(t, f.dirMarkerKeys, "backup/20261208/part-2/")
 }

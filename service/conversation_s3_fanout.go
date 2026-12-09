@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/setting/conversation_log_setting"
@@ -53,12 +54,13 @@ func newConversationExportS3Fanout(ctx context.Context, job *model.ConversationE
 	}
 	// One budget for the entire job, not one budget per destination.
 	limiter := make(chan struct{}, concurrency)
+	uploadStarted := time.Now()
 	for _, destination := range setting.Destinations() {
 		if err := ctx.Err(); err != nil {
 			fanout.CancelAndWait()
 			return nil, err
 		}
-		pipeline, err := newConversationExportS3ShardUploadPipeline(ctx, job, destination, limiter)
+		pipeline, err := newConversationExportS3ShardUploadPipeline(ctx, job, destination, uploadStarted, limiter)
 		if err != nil {
 			fanout.failures = append(fanout.failures, fmt.Errorf("s3 destination %s: %w", destination.Bucket, err))
 			continue

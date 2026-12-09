@@ -23,9 +23,9 @@ import (
 // When S3Setting.RotationEnabled is true, export shards are uploaded flat into
 // a rotating set of directories instead of the legacy per-job subdirectory:
 //
-//	{prefix}/{base}/conversation-logs-....jsonl.gz
-//	{prefix}/{base}-2/conversation-logs-....jsonl.gz
-//	{prefix}/{base}-3/...
+//	{prefix}/{YYYYMMDD}/part/conversation-logs-....jsonl.gz
+//	{prefix}/{YYYYMMDD}/part-2/conversation-logs-....jsonl.gz
+//	{prefix}/{YYYYMMDD}/part-3/...
 //
 // Each directory holds at most RotationMaxObjects compressed shard files. Once a directory
 // is full, a zero-byte marker object "{base}-N-{count}-completed/" is written
@@ -127,8 +127,9 @@ func rotationDirOrdinal(base, dirName string) (int, bool) {
 // uploadConversationExportShardsRotating uploads only the compressed shard files,
 // flat, into the rotating directory scheme. manifest.json is intentionally not
 // uploaded in this mode.
-func uploadConversationExportShardsRotating(ctx context.Context, job *model.ConversationExportJob, shards []TopManifestShard, setting conversation_log_setting.S3Setting) error {
+func uploadConversationExportShardsRotating(ctx context.Context, job *model.ConversationExportJob, shards []TopManifestShard, setting conversation_log_setting.S3Setting, at time.Time) error {
 	setting = normalizeConversationS3Setting(setting)
+	setting.Prefix = dailyS3ExportPrefix(setting.Prefix, true, at)
 	maxObjects := setting.RotationMaxObjects
 	if maxObjects <= 0 {
 		min, _ := conversation_log_setting.RotationMaxObjectsBounds()
@@ -222,7 +223,12 @@ func uploadConversationExportShardsRotating(ctx context.Context, job *model.Conv
 }
 
 func GetConversationS3RotationStatus(ctx context.Context, setting conversation_log_setting.S3Setting) (ConversationS3RotationStatus, error) {
+	return conversationS3RotationStatusAt(ctx, setting, time.Now())
+}
+
+func conversationS3RotationStatusAt(ctx context.Context, setting conversation_log_setting.S3Setting, at time.Time) (ConversationS3RotationStatus, error) {
 	setting = normalizeConversationS3Setting(setting)
+	setting.Prefix = dailyS3ExportPrefix(setting.Prefix, setting.RotationEnabled, at)
 	maxObjects := setting.RotationMaxObjects
 	if maxObjects <= 0 {
 		min, _ := conversation_log_setting.RotationMaxObjectsBounds()

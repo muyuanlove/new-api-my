@@ -24,7 +24,7 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 
 	info.InitChannelMeta(c)
 	service.StartConversationCapture(c, info)
-	defer service.ReleaseConversationCapture(c)
+	defer service.ReleaseConversationCapture(c, info)
 
 	claudeReq, ok := info.Request.(*dto.ClaudeRequest)
 

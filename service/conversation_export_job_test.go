@@ -511,7 +511,7 @@ func TestShardWriterStateUploadsShardAsCompressionCompletes(t *testing.T) {
 		SecretKey:         "sk",
 		Prefix:            "exports/conversation",
 		UploadConcurrency: 1,
-	})
+	}, time.Now())
 	require.NoError(t, err)
 
 	state := &shardWriterState{
@@ -643,32 +643,16 @@ func TestConversationDataKindForRecordsPreservesSessionIntegrity(t *testing.T) {
 }
 
 // TestConversationDataKindExportable pins the export-scope policy: only the
-// responses and messages entrypoints are exportable; completions and
+// Responses, Messages and Gemini conversations are exportable; completions and
 // unclassifiable ("mixed") traffic is dropped before reaching a shard.
 func TestConversationDataKindExportable(t *testing.T) {
 	require.True(t, conversationDataKindExportable(conversationDataKindResponses))
 	require.True(t, conversationDataKindExportable(conversationDataKindMessages))
+	require.True(t, conversationDataKindExportable(conversationDataKindGemini))
 	require.False(t, conversationDataKindExportable(conversationDataKindCompletions))
 	require.False(t, conversationDataKindExportable(conversationDataKindMixed))
 	require.False(t, conversationDataKindExportable("unknown"))
 	require.False(t, conversationDataKindExportable(""))
-}
-
-// TestConversationLogStorable pins the write-time storage gate: only records
-// classified as responses or messages may be persisted. Completions and
-// unclassifiable ("mixed") traffic is dropped before the DB write, so it never
-// reaches the database.
-func TestConversationLogStorable(t *testing.T) {
-	require.True(t, conversationLogStorable(&model.ConversationLog{RequestPath: "/v1/responses"}))
-	require.True(t, conversationLogStorable(&model.ConversationLog{RequestPath: "/v1/messages"}))
-	require.True(t, conversationLogStorable(&model.ConversationLog{RelayFormat: "openai_responses"}))
-	require.True(t, conversationLogStorable(&model.ConversationLog{RelayFormat: "claude"}))
-	// completions (chat) and Gemini both classify outside the export scope.
-	require.False(t, conversationLogStorable(&model.ConversationLog{RequestPath: "/v1/chat/completions"}))
-	require.False(t, conversationLogStorable(&model.ConversationLog{RelayFormat: "openai"}))
-	require.False(t, conversationLogStorable(&model.ConversationLog{RelayFormat: "gemini"}))
-	require.False(t, conversationLogStorable(&model.ConversationLog{}))
-	require.False(t, conversationLogStorable(nil))
 }
 
 func TestSessionProcessedSourceIDsAllowDeletingRejectedSessionRows(t *testing.T) {

@@ -18,7 +18,7 @@ import (
 func ResponsesHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types.NewAPIError) {
 	info.InitChannelMeta(c)
 	service.StartConversationCapture(c, info)
-	defer service.ReleaseConversationCapture(c)
+	defer service.ReleaseConversationCapture(c, info)
 
 	var responsesReq *dto.OpenAIResponsesRequest
 	switch req := info.Request.(type) {

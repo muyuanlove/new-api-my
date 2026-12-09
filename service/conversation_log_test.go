@@ -25,18 +25,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestIsConversationLogRelayFormat pins the capture-time pre-filter: only the
-// Claude messages API and the Responses API are captured. OpenAI chat
-// completions and Gemini are never stored, so they are not captured at all.
-func TestIsConversationLogRelayFormat(t *testing.T) {
-	require.True(t, isConversationLogRelayFormat(types.RelayFormatClaude))
-	require.True(t, isConversationLogRelayFormat(types.RelayFormatOpenAIResponses))
-	require.True(t, isConversationLogRelayFormat(types.RelayFormatOpenAIResponsesCompaction))
-	require.False(t, isConversationLogRelayFormat(types.RelayFormatOpenAI))
-	require.False(t, isConversationLogRelayFormat(types.RelayFormatGemini))
-	require.False(t, isConversationLogRelayFormat(types.RelayFormat("")))
-}
-
 func updateConversationLogTestSettings(t *testing.T, values map[string]string) {
 	t.Helper()
 	cfg := config.GlobalConfig.Get("conversation_log_setting")
@@ -902,7 +890,7 @@ func TestRecordConversationLogPreservesRelaykitPayloadAndScopedUsage(t *testing.
 	waitConversationLogCapacityStatus(t)
 	StartConversationCapture(c, info)
 	require.NotNil(t, info.ConversationCapture)
-	t.Cleanup(func() { ReleaseConversationCapture(c); common.CleanupBodyStorage(c) })
+	t.Cleanup(func() { ReleaseConversationCapture(c, info); common.CleanupBodyStorage(c) })
 	relaycommon.SetConversationUpstreamRequest(info, []byte(requestBody))
 	info.ConversationCapture.AppendUpstreamResponseBody([]byte(responseBody))
 	other := model.NewLogOther()
@@ -927,6 +915,61 @@ func TestRecordConversationLogPreservesRelaykitPayloadAndScopedUsage(t *testing.
 	assert.Equal(t, "tiered_expr", metadata["billing_mode"])
 	assert.Equal(t, map[string]any{"channel_id": float64(3)}, metadata["admin_info"])
 	assert.Equal(t, map[string]any{"source": "merge-test"}, metadata["root_info"])
+}
+
+func TestConversationCaptureStoresChannelChatRegardlessOfProtocol(t *testing.T) {
+	setupConversationExportJobTestDB(t)
+	restoreConversationLogTestSettings(t)
+	previous := common.ConversationLogStoreConfigured
+	common.ConversationLogStoreConfigured = true
+	t.Cleanup(func() { common.ConversationLogStoreConfigured = previous })
+	updateConversationLogTestSettings(t, map[string]string{"capture_enabled": "true", "async_write_enabled": "false"})
+	oldRules := conversation_log_setting.GetSetting().APIHijackEnforceSessionRules
+	t.Cleanup(func() {
+		updateConversationLogTestSettings(t, map[string]string{"api_hijack_enforce_session_rules": strconv.FormatBool(oldRules)})
+	})
+	updateConversationLogTestSettings(t, map[string]string{"api_hijack_enforce_session_rules": "false"})
+	waitConversationLogCapacityStatus(t)
+	for _, tc := range []struct {
+		format                    types.RelayFormat
+		path, req, resp, provider string
+	}{
+		{types.RelayFormatGemini, "/v1beta/models/gemini-test:generateContent", `{"contents":[{"parts":[{"text":"hello"}]}]}`, `{"candidates":[{"content":{"parts":[{"text":"hi"}]}}]}`, "google"},
+		{types.RelayFormatOpenAI, "/v1/chat/completions", `{"model":"chat-test","messages":[{"role":"user","content":"hello"}]}`, `{"choices":[{"message":{"role":"assistant","content":"hi"}}]}`, "openai"},
+	} {
+		t.Run(string(tc.format), func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.req))
+			c.Request.Header.Set("Content-Type", "application/json")
+			c.Request.Header.Set("X-Session-Id", "session")
+			info := &relaycommon.RelayInfo{RelayFormat: tc.format, RequestURLPath: tc.path, ChannelMeta: &relaycommon.ChannelMeta{ChannelId: 3, ChannelOtherSettings: dto.ChannelOtherSettings{ConversationLogEnabled: true}}}
+			t.Cleanup(func() { ReleaseConversationCapture(c, info); common.CleanupBodyStorage(c) })
+			StartConversationCapture(c, info)
+			require.NotNil(t, info.ConversationCapture)
+			relaycommon.SetConversationUpstreamRequest(info, []byte(tc.req))
+			info.ConversationCapture.AppendUpstreamResponseBody([]byte(tc.resp))
+			RecordConversationLogAfterConsume(c, info, textQuotaSummary{}, &dto.Usage{}, "test", model.NewLogOther())
+			var rows []model.ConversationLog
+			require.NoError(t, model.LOG_DB.Where("relay_format = ?", string(tc.format)).Find(&rows).Error)
+			require.Len(t, rows, 1)
+			assert.Equal(t, 3, rows[0].ChannelId)
+			assert.Equal(t, tc.provider, rows[0].Provider)
+			assert.JSONEq(t, tc.req, rows[0].RequestBody)
+			assert.JSONEq(t, tc.resp, rows[0].ResponseBody)
+			assert.Zero(t, rows[0].ExportedAt)
+			if tc.format == types.RelayFormatGemini {
+				assert.Equal(t, ConversationValidationValid, rows[0].ValidationStatus, rows[0].InvalidReason)
+			} else {
+				assert.Equal(t, ConversationValidationNonCompliant, rows[0].ValidationStatus)
+				assert.Equal(t, "filtered_by_data_kind", rows[0].InvalidReason)
+			}
+			ReleaseConversationCapture(c, info)
+			info.ChannelOtherSettings.ConversationLogEnabled = false
+			StartConversationCapture(c, info)
+			require.Nil(t, info.ConversationCapture)
+			require.Nil(t, relaycommon.GetConversationCapture(c))
+		})
+	}
 }
 
 // Regression for capacity pressure after a failed backup. Logical byte counts

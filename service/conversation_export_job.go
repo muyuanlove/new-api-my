@@ -47,6 +47,7 @@ const (
 const (
 	conversationDataKindResponses   = "responses"
 	conversationDataKindMessages    = "messages"
+	conversationDataKindGemini      = "gemini"
 	conversationDataKindCompletions = "completions"
 	conversationDataKindMixed       = "mixed"
 	conversationDataKindData        = "data"
@@ -820,7 +821,7 @@ func executeExportJob(ctx context.Context, job *model.ConversationExportJob) err
 		Mode:             job.Mode,
 		PackageFormat:    "jsonl.gz",
 		DataFilePath:     "conversation-logs-{mode}-{trigger}-{timestamp}-{job}-shard000N.jsonl.gz",
-		PathDescription:  "Each shard is one gzip-compressed JSONL file holding a single API entrypoint (responses or messages). Decompress it to read one API-format record per line; the shard's kind and data filename are listed in shards[].data_files.",
+		PathDescription:  "Each shard is one gzip-compressed JSONL file holding a single API entrypoint (responses, messages or gemini). Decompress it to read one API-format record per line; the shard's kind and data filename are listed in shards[].data_files.",
 		CreatedAt:        job.CreatedAt,
 		FinishedAt:       common.GetTimestamp(),
 		ShardTargetBytes: job.ShardTargetBytes,
@@ -1570,7 +1571,7 @@ func (s *shardWriterState) closeCurrentShard(ctx context.Context) error {
 		legacySHA = dataFiles[0].SHA256
 	}
 
-	// Each shard holds a single data kind (responses or messages), so it is
+	// Each shard holds a single data kind (responses, messages or gemini), so it is
 	// always delivered as a flat .jsonl.gz — never a multi-file .tar.gz.
 	outputPath := filepath.Join(s.outputDir, fileBase+".jsonl.gz")
 	tmpPath := filepath.Join(s.tmpDir, fileBase+".jsonl.gz")
@@ -1784,6 +1785,7 @@ func orderedConversationDataKinds() []string {
 	return []string{
 		conversationDataKindResponses,
 		conversationDataKindMessages,
+		conversationDataKindGemini,
 		conversationDataKindCompletions,
 		conversationDataKindMixed,
 	}
@@ -1793,6 +1795,8 @@ func normalizeConversationDataKind(kind string) string {
 	switch strings.ToLower(strings.TrimSpace(kind)) {
 	case conversationDataKindResponses:
 		return conversationDataKindResponses
+	case conversationDataKindGemini:
+		return conversationDataKindGemini
 	case conversationDataKindMessages:
 		return conversationDataKindMessages
 	case conversationDataKindCompletions:
@@ -1804,32 +1808,24 @@ func normalizeConversationDataKind(kind string) string {
 
 // conversationDataKindExportable reports whether a record/session of this kind
 // should be written to the export at all. Exports are currently restricted to
-// the responses (/v1/responses) and messages (/v1/messages) API entrypoints;
+// Responses, Messages and native Gemini conversations;
 // completions and unclassifiable ("mixed") traffic is dropped before it reaches
 // a shard data file.
 func conversationDataKindExportable(kind string) bool {
 	switch normalizeConversationDataKind(kind) {
-	case conversationDataKindResponses, conversationDataKindMessages:
+	case conversationDataKindResponses, conversationDataKindMessages, conversationDataKindGemini:
 		return true
 	default:
 		return false
 	}
 }
 
-// conversationLogStorable reports whether a freshly built log should be written
-// to the database at all. Storage is restricted to the same responses/messages
-// entrypoints the export pipeline keeps, so completions and unclassifiable
-// ("mixed") traffic is dropped at write time and never persisted. This is the
-// authoritative write-time gate; isConversationLogRelayFormat is the cheaper
-// capture-time pre-filter that must stay consistent with it.
-func conversationLogStorable(log *model.ConversationLog) bool {
-	return conversationDataKindExportable(conversationDataKindForLog(log))
-}
-
 func conversationDataKindLabel(kind string) string {
 	switch normalizeConversationDataKind(kind) {
 	case conversationDataKindResponses:
 		return "Responses"
+	case conversationDataKindGemini:
+		return "Gemini"
 	case conversationDataKindMessages:
 		return "Messages"
 	case conversationDataKindCompletions:
@@ -1870,6 +1866,8 @@ func conversationDataKindForRelayFormat(format string) string {
 	switch strings.ToLower(strings.TrimSpace(format)) {
 	case "openai_responses", "openai_responses_compaction":
 		return conversationDataKindResponses
+	case "gemini":
+		return conversationDataKindGemini
 	case "claude":
 		return conversationDataKindMessages
 	case "openai":
@@ -2052,8 +2050,7 @@ func exportAPIHijackSharded(ctx context.Context, query model.ConversationLogQuer
 	// so the export scan only sees admitted `valid` records — no per-record
 	// re-evaluation needed here.
 	//
-	// The scan walks records in id order, so the two exportable kinds (responses,
-	// messages) arrive interleaved. Feeding that straight into appendLine would
+	// The scan walks records in id order, so the exportable kinds arrive interleaved. Feeding that straight into appendLine would
 	// seal a shard on almost every record (each shard holds a single kind) and
 	// emit thousands of tiny *-data.jsonl.gz files. Instead we spool each record
 	// into a per-kind temp file during the single scan, then replay each kind
@@ -2872,7 +2869,7 @@ func dedupeSessionSpool(ctx context.Context, metaPath string, summary *Conversat
 
 func streamSessionSpoolToShards(ctx context.Context, spool *sessionExportSpool, keep map[int64]struct{}, state *shardWriterState) error {
 	// Stream one data kind at a time so that all sessions of a given entrypoint
-	// (responses, then messages) land in contiguous shards. The spool is ordered
+	// (responses, messages, then gemini) land in contiguous shards. The spool is ordered
 	// by session_id hash, so the two kinds are interleaved record-by-record; if we
 	// fed that order straight into appendLine, its "seal the shard whenever the
 	// kind changes" rule (each shard holds a single kind) would close a shard on
@@ -3172,7 +3169,7 @@ func buildSessionSpoolFromBuckets(ctx context.Context, bucketPaths []string, spo
 			if summaryByKind != nil {
 				ensureSessionExportSummaryByKind(summaryByKind, kind).TotalSessions++
 			}
-			// Exports are restricted to the responses/messages entrypoints; drop
+			// Exports are restricted to the supported conversational entrypoints; drop
 			// whole sessions whose aggregated kind is completions or mixed.
 			if !conversationDataKindExportable(kind) {
 				summary.RejectedSessionsByReason["filtered_by_data_kind"]++

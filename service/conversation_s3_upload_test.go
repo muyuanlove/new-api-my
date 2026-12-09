@@ -1,6 +1,8 @@
 package service
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"errors"
 	"fmt"
@@ -17,6 +19,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting/conversation_log_setting"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -32,14 +35,21 @@ func TestBuildConversationExportS3ShardTargetsSkipsManifest(t *testing.T) {
 	outputDir := filepath.Join(t.TempDir(), "api_hijack_jsonl-20260528T010203-abcdef12")
 	job := &model.ConversationExportJob{OutputDirectory: outputDir}
 
-	targets := buildConversationExportS3ShardTargets("/exports/conversation/", job, []TopManifestShard{
+	targets := buildConversationExportS3ShardTargets("/exports/conversation/", time.Date(2026, 12, 7, 16, 0, 0, 0, time.UTC), job, []TopManifestShard{
 		{File: "conversation-logs-api-auto-20260528T010203-abcdef12-shard0001.jsonl.gz"},
 	})
 
 	require.Len(t, targets, 1)
 	require.Equal(t, "conversation-logs-api-auto-20260528T010203-abcdef12-shard0001.jsonl.gz", targets[0].FileName)
-	require.Equal(t, "exports/conversation/api_hijack_jsonl-20260528T010203-abcdef12/conversation-logs-api-auto-20260528T010203-abcdef12-shard0001.jsonl.gz", targets[0].ObjectKey)
+	require.Equal(t, "exports/conversation/20261208/api_hijack_jsonl-20260528T010203-abcdef12/conversation-logs-api-auto-20260528T010203-abcdef12-shard0001.jsonl.gz", targets[0].ObjectKey)
 	require.NotContains(t, targets[0].ObjectKey, "manifest.json")
+}
+
+func TestDailyS3ExportPrefixAtBeijingMidnight(t *testing.T) {
+	midnight := time.Date(2026, 12, 7, 16, 0, 0, 0, time.UTC)
+	require.Equal(t, "20261207", dailyS3ExportPrefix("", false, midnight.Add(-time.Nanosecond)))
+	require.Equal(t, "20261208", dailyS3ExportPrefix("", false, midnight))
+	require.Equal(t, "exports/conversations/20261208/part", dailyS3ExportPrefix("/exports/conversations/", true, midnight))
 }
 
 func TestUploadS3ObjectFromFileUsesPathStyleForLocalEndpoint(t *testing.T) {
@@ -257,10 +267,11 @@ func TestConversationS3MultiTargetExportCommit(t *testing.T) {
 			for i, record := range []struct{ path, format, request, response string }{
 				{"/v1/responses", "openai_responses", `{"model":"gpt-5","input":"hi"}`, `{"output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}],"usage":{"total_tokens":3}}`},
 				{"/v1/messages", "claude", `{"model":"claude","messages":[{"role":"user","content":"hi"}]}`, `{"content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":1,"output_tokens":1}}`},
+				{"/v1beta/models/gemini-test:generateContent", "gemini", `{"contents":[{"parts":[{"text":"hello"}]}]}`, `{"candidates":[{"content":{"parts":[{"text":"gemini-reply"}]}}]}`},
 			} {
 				require.NoError(t, model.CreateConversationLog(&model.ConversationLog{
 					CreatedAt: 1710000000 + int64(i), SessionId: fmt.Sprintf("s%d", i),
-					Provider: "test", RequestPath: record.path, RelayFormat: record.format,
+					ModelName: "test-model", Provider: providerForRelayFormat(types.RelayFormat(record.format)), RequestPath: record.path, RelayFormat: record.format,
 					RequestBody: record.request, ResponseBody: record.response,
 					RequestTime: 1710000000 + int64(i), ResponseTime: 1710000001 + int64(i),
 					ValidationStatus: ConversationValidationValid,
@@ -285,9 +296,26 @@ func TestConversationS3MultiTargetExportCommit(t *testing.T) {
 				require.NoError(t, err)
 				assert.Empty(t, rows)
 				assert.NoDirExists(t, job.OutputDirectory)
-				require.Len(t, bodies["primary"], 2)
+				require.Len(t, bodies["primary"], 3)
 				assert.Equal(t, bodies["primary"], bodies["secondary"])
-				require.Len(t, logs, 4)
+				foundGemini := false
+				for key, body := range bodies["primary"] {
+
+					zr, err := gzip.NewReader(bytes.NewReader(body))
+					require.NoError(t, err)
+					data, err := io.ReadAll(zr)
+					require.NoError(t, err)
+					require.NoError(t, zr.Close())
+					var record StrictAPIRecord
+					require.NoError(t, common.Unmarshal(bytes.TrimSpace(data), &record))
+					if record.Provider == "google" {
+						assert.Contains(t, record.ResponseBody, "gemini-reply")
+						foundGemini = true
+					}
+					assert.Regexp(t, `^exports/[0-9]{8}/export/[^/]+$`, key)
+				}
+				require.True(t, foundGemini)
+				require.Len(t, logs, 6)
 				for _, log := range logs {
 					assert.Equal(t, model.ConversationS3UploadStatusSucceeded, log.Status)
 				}
@@ -298,7 +326,7 @@ func TestConversationS3MultiTargetExportCommit(t *testing.T) {
 				} else {
 					assert.Contains(t, err.Error(), failedBucket)
 				}
-				require.Len(t, rows, 2)
+				require.Len(t, rows, 3)
 				for _, row := range rows {
 					assert.Zero(t, row.ExportedAt)
 					assert.Empty(t, row.ExportBatchId)
@@ -312,7 +340,7 @@ func TestConversationS3MultiTargetExportCommit(t *testing.T) {
 				assert.FileExists(t, filepath.Join(job.OutputDirectory, "manifest.json"))
 				shards, err := filepath.Glob(filepath.Join(job.OutputDirectory, "*.jsonl.gz"))
 				require.NoError(t, err)
-				assert.Len(t, shards, 2)
+				assert.Len(t, shards, 3)
 				// Simulate a process restart before the worker finalizes its status.
 				// Startup must mark the orphan failed without reclaiming S3 output.
 				CleanupOrphanedExportJobs()
@@ -336,7 +364,7 @@ func TestConversationS3MultiTargetExportCommit(t *testing.T) {
 				cleanupConversationLogs(context.Background())
 				var remaining []*model.ConversationLog
 				require.NoError(t, model.LOG_DB.Find(&remaining).Error)
-				require.Len(t, remaining, 2)
+				require.Len(t, remaining, 3)
 				for _, row := range remaining {
 					assert.Zero(t, row.ExportedAt)
 				}
@@ -348,7 +376,7 @@ func TestConversationS3MultiTargetExportCommit(t *testing.T) {
 				if failedBucket == healthy {
 					healthy = "secondary"
 				}
-				assert.Len(t, bodies[healthy], 2)
+				assert.Len(t, bodies[healthy], 3)
 				var healthySuccess int
 				for _, log := range logs {
 					assert.Equal(t, server.URL, log.Endpoint)
@@ -356,7 +384,7 @@ func TestConversationS3MultiTargetExportCommit(t *testing.T) {
 						healthySuccess++
 					}
 				}
-				assert.Equal(t, 2, healthySuccess)
+				assert.Equal(t, 3, healthySuccess)
 			}
 		})
 	}

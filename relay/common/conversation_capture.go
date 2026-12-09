@@ -105,7 +105,7 @@ func NewConversationCapture(maxTotalBytes int64) *ConversationCapture {
 }
 
 func SetConversationCapture(c *gin.Context, capture *ConversationCapture) {
-	if c == nil || capture == nil {
+	if c == nil {
 		return
 	}
 	c.Set(conversationCaptureContextKey, capture)
