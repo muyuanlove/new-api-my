@@ -642,6 +642,9 @@ func uploadConversationExportArtifactToS3(ctx context.Context, client *http.Clie
 			"progress": fmt.Sprintf("uploading S3 object %s part %d/%d (%.1f%%)", target.FileName, partNumber, totalParts, pct),
 		})
 	}
+	observe, release := conversationS3Live.track(log.Id)
+	defer release()
+	ctx = withS3TransferObserver(ctx, observe)
 	result, err := uploadS3ObjectFromFile(ctx, client, setting, target.LocalPath, target.ObjectKey, progress)
 	if err != nil {
 		message := redactS3UploadError(err.Error(), setting)
@@ -686,13 +689,22 @@ func uploadS3ObjectFromFile(ctx context.Context, client *http.Client, setting co
 
 func uploadS3ObjectSingleWithStyles(ctx context.Context, client *http.Client, setting conversation_log_setting.S3Setting, localPath, objectKey, payloadHash string, fileSize int64, onProgress s3UploadProgress) (s3UploadResult, error) {
 	var lastErr error
-	for _, pathStyle := range s3UploadAddressingStyles(setting) {
-		etag, err := putS3Object(ctx, client, setting, localPath, objectKey, payloadHash, fileSize, pathStyle)
+	styles := s3UploadAddressingStyles(setting)
+	for i, pathStyle := range styles {
+		if err := ctx.Err(); err != nil {
+			return s3UploadResult{}, err
+		}
+		state := s3TransferState{Part: 1, Parts: 1, Attempt: i + 1, Total: fileSize}
+		etag, last, err := putS3Object(ctx, client, setting, localPath, objectKey, payloadHash, state, pathStyle)
 		if err == nil {
 			if onProgress != nil {
 				onProgress(fileSize, fileSize, 1, 1)
 			}
-			return s3UploadResult{ContentSHA256: payloadHash, ETag: etag, FileSize: fileSize}, nil
+			return s3UploadResult{ContentSHA256: payloadHash, ETag: strings.Trim(etag, `"`), FileSize: fileSize}, nil
+		}
+		if i+1 < len(styles) && ctx.Err() == nil && !last.LastProgress.IsZero() {
+			last.Phase = "retrying"
+			last.publish(ctx)
 		}
 		lastErr = err
 	}
@@ -738,7 +750,10 @@ func uploadS3ObjectMultipart(ctx context.Context, client *http.Client, setting c
 		if err := ctx.Err(); err != nil {
 			return s3UploadResult{}, err
 		}
-		uploadID, err = initiateS3MultipartUpload(ctx, client, setting, endpointURL, objectKey, pathStyle)
+		state := s3TransferState{Phase: "initiating", Total: fileSize}
+		uploadID, err = state.awaitControl(ctx, func(ctx context.Context) (string, error) {
+			return initiateS3MultipartUpload(ctx, client, setting, endpointURL, objectKey, pathStyle)
+		})
 		if err == nil {
 			break
 		}
@@ -785,7 +800,8 @@ func uploadS3ObjectMultipart(ctx context.Context, client *http.Client, setting c
 			return s3UploadResult{}, err
 		}
 		partHash := hex.EncodeToString(partHasher.Sum(nil))
-		etag, err := uploadS3MultipartPartWithRetry(ctx, client, setting, endpointURL, objectKey, uploadID, partNumber, file, uploaded, partBytes, partHash, pathStyle)
+		state := s3TransferState{Part: partNumber, Parts: totalParts, Confirmed: uploaded, Total: fileSize}
+		etag, err := uploadS3MultipartPartWithRetry(ctx, client, setting, endpointURL, objectKey, uploadID, state, file, partBytes, partHash, pathStyle)
 		if err != nil {
 			return s3UploadResult{}, err
 		}
@@ -795,7 +811,10 @@ func uploadS3ObjectMultipart(ctx context.Context, client *http.Client, setting c
 			onProgress(uploaded, fileSize, partNumber, totalParts)
 		}
 	}
-	etag, err := completeS3MultipartUpload(ctx, client, setting, endpointURL, objectKey, uploadID, parts, pathStyle)
+	state := s3TransferState{Phase: "completing", Total: fileSize, Confirmed: uploaded, LastProgress: time.Now()}
+	etag, err := state.awaitControl(ctx, func(ctx context.Context) (string, error) {
+		return completeS3MultipartUpload(ctx, client, setting, endpointURL, objectKey, uploadID, parts, pathStyle)
+	})
 	if err != nil {
 		return s3UploadResult{}, fmt.Errorf("complete multipart: %w", err)
 	}
@@ -849,13 +868,22 @@ func initiateS3MultipartUpload(ctx context.Context, client *http.Client, setting
 
 // UploadPart is idempotent for a fixed (key, upload ID, part number).
 // Reopen the exact byte range and sign a fresh request on every attempt.
-func uploadS3MultipartPartWithRetry(ctx context.Context, client *http.Client, setting conversation_log_setting.S3Setting, endpointURL *url.URL, objectKey, uploadID string, partNumber int, file io.ReaderAt, offset, partBytes int64, payloadHash string, pathStyle bool) (string, error) {
+func uploadS3MultipartPartWithRetry(ctx context.Context, client *http.Client, setting conversation_log_setting.S3Setting, endpointURL *url.URL, objectKey, uploadID string, state s3TransferState, file io.ReaderAt, partBytes int64, payloadHash string, pathStyle bool) (string, error) {
 	const maxAttempts = 1 + 5 // Initial upload plus five retries.
+	reqURL := buildS3ObjectURL(endpointURL, setting.Bucket, objectKey, pathStyle)
+	q := reqURL.Query()
+	q.Set("partNumber", strconv.Itoa(state.Part))
+	q.Set("uploadId", uploadID)
+	reqURL.RawQuery = q.Encode()
 	for attempt := 1; ; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return "", err
 		}
-		etag, err := uploadS3MultipartPart(ctx, client, setting, endpointURL, objectKey, uploadID, partNumber, io.NewSectionReader(file, offset, partBytes), partBytes, payloadHash, pathStyle)
+		state.Attempt = attempt
+		etag, last, err := state.put(ctx, client, setting, reqURL, io.NewSectionReader(file, state.Confirmed, partBytes), partBytes, payloadHash)
+		if err == nil && strings.TrimSpace(etag) == "" {
+			err = errS3PartMissingETag
+		}
 		if err == nil {
 			return etag, nil
 		}
@@ -863,12 +891,10 @@ func uploadS3MultipartPartWithRetry(ctx context.Context, client *http.Client, se
 			return "", ctx.Err()
 		}
 		if attempt == maxAttempts || !retryableS3PartError(err) {
-			return "", fmt.Errorf("upload part %d (attempt %d): %w", partNumber, attempt, err)
+			return "", fmt.Errorf("upload part %d (attempt %d): %w", state.Part, attempt, err)
 		}
-		select {
-		case <-ctx.Done():
-			return "", ctx.Err()
-		case <-time.After(time.Second << (attempt - 1)):
+		if err := last.waitForRetry(ctx, time.Second<<(attempt-1)); err != nil {
+			return "", err
 		}
 	}
 }
@@ -893,25 +919,7 @@ func retryableS3PartError(err error) bool {
 	if e, ok := errors.AsType[net.Error](err); ok && e.Timeout() {
 		return true
 	}
-	return errors.Is(err, errS3PartMissingETag) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNREFUSED)
-}
-
-func uploadS3MultipartPart(ctx context.Context, client *http.Client, setting conversation_log_setting.S3Setting, endpointURL *url.URL, objectKey, uploadID string, partNumber int, body io.Reader, partBytes int64, payloadHash string, pathStyle bool) (string, error) {
-	reqURL := buildS3ObjectURL(endpointURL, setting.Bucket, objectKey, pathStyle)
-	q := reqURL.Query()
-	q.Set("partNumber", strconv.Itoa(partNumber))
-	q.Set("uploadId", uploadID)
-	reqURL.RawQuery = q.Encode()
-	resp, err := sendS3Request(ctx, client, http.MethodPut, reqURL, body, partBytes, payloadHash, setting)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-	etag := resp.Header.Get("ETag")
-	if strings.TrimSpace(etag) == "" {
-		return "", errS3PartMissingETag
-	}
-	return etag, nil
+	return errors.Is(err, errS3TransferStalled) || errors.Is(err, errS3ResponseTimeout) || errors.Is(err, errS3PartMissingETag) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNREFUSED)
 }
 
 func completeS3MultipartUpload(ctx context.Context, client *http.Client, setting conversation_log_setting.S3Setting, endpointURL *url.URL, objectKey, uploadID string, parts []s3CompletedPart, pathStyle bool) (string, error) {
@@ -955,24 +963,19 @@ func abortS3MultipartUpload(ctx context.Context, client *http.Client, setting co
 	return nil
 }
 
-func putS3Object(ctx context.Context, client *http.Client, setting conversation_log_setting.S3Setting, localPath, objectKey, payloadHash string, fileSize int64, pathStyle bool) (string, error) {
+func putS3Object(ctx context.Context, client *http.Client, setting conversation_log_setting.S3Setting, localPath, objectKey, payloadHash string, state s3TransferState, pathStyle bool) (string, s3TransferState, error) {
 	file, err := os.Open(localPath)
 	if err != nil {
-		return "", err
+		return "", state, err
 	}
 	defer file.Close()
 
 	endpointURL, err := normalizeS3Endpoint(setting.Endpoint)
 	if err != nil {
-		return "", err
+		return "", state, err
 	}
 	reqURL := buildS3ObjectURL(endpointURL, setting.Bucket, objectKey, pathStyle)
-	resp, err := sendS3Request(ctx, client, http.MethodPut, reqURL, file, fileSize, payloadHash, setting)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-	return strings.Trim(resp.Header.Get("ETag"), `"`), nil
+	return state.put(ctx, client, setting, reqURL, file, state.Total, payloadHash)
 }
 
 func putS3ObjectBytes(ctx context.Context, client *http.Client, setting conversation_log_setting.S3Setting, endpointURL *url.URL, objectKey string, payload []byte, payloadHash string, pathStyle bool) (string, error) {
@@ -1160,7 +1163,7 @@ func newConversationS3HTTPClient() *http.Client {
 			KeepAlive: 30 * time.Second,
 		}).DialContext,
 		TLSHandshakeTimeout:   15 * time.Second,
-		ResponseHeaderTimeout: 120 * time.Second,
+		ResponseHeaderTimeout: s3ResponseWaitLimit,
 		IdleConnTimeout:       90 * time.Second,
 		ExpectContinueTimeout: 10 * time.Second,
 	}

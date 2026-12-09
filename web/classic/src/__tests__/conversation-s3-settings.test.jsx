@@ -26,9 +26,8 @@ import {
   waitFor,
   within,
 } from '@testing-library/react';
-import { afterAll, afterEach, beforeAll, expect, test, vi } from 'vitest';
-import i18next from 'i18next';
-import { initReactI18next } from 'react-i18next';
+import { afterEach, expect, test, vi } from 'vitest';
+import './companion-semi-test-setup';
 import { Modal, Toast } from '@douyinfe/semi-ui';
 import { api } from '@/lib/http-client';
 import S3AdditionalTargets from '../pages/ConversationLog/S3AdditionalTargets';
@@ -39,50 +38,6 @@ import {
   singleS3Target,
 } from '../pages/ConversationLog/s3Settings';
 
-// Semi's illustration player probes canvas at module import; jsdom has none.
-const originalCanvasContext = vi.hoisted(() => {
-  const original = HTMLCanvasElement.prototype.getContext;
-  HTMLCanvasElement.prototype.getContext = () => ({
-    fillRect() {},
-    clearRect() {},
-    getImageData: () => ({ data: [] }),
-  });
-  return original;
-});
-afterAll(() => {
-  HTMLCanvasElement.prototype.getContext = originalCanvasContext;
-});
-
-// Resolve the real ESM builds so Vitest dedupes React across the React 18
-// companion and React 19 host. No UI behavior is mocked.
-vi.mock(
-  '@douyinfe/semi-ui',
-  async () => import('../../node_modules/@douyinfe/semi-ui/lib/es/index.js'),
-);
-vi.mock(
-  '@douyinfe/semi-icons',
-  async () => import('../../node_modules/@douyinfe/semi-icons/lib/es/index.js'),
-);
-vi.mock(
-  '@douyinfe/semi-illustrations',
-  async () =>
-    import('../../node_modules/@douyinfe/semi-illustrations/lib/es/index.js'),
-);
-vi.mock(
-  '@douyinfe/semi-animation-react',
-  async () =>
-    import('../../node_modules/@douyinfe/semi-animation-react/lib/es/index.js'),
-);
-vi.mock(
-  'react-i18next',
-  async () => import('../../node_modules/react-i18next/dist/es/index.js'),
-);
-
-beforeAll(async () => {
-  await i18next
-    .use(initReactI18next)
-    .init({ lng: 'en', resources: { en: { translation: {} } } });
-});
 // Adapt React 18's imperative DOM API to the host test renderer. Toasts still
 // render their real component; this is only a renderer-version bridge.
 vi.mock('react-dom', async (importOriginal) => {

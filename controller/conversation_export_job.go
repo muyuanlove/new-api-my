@@ -70,7 +70,7 @@ func ListS3UploadLogs(c *gin.Context) {
 		return
 	}
 	page.SetTotal(int(total))
-	page.SetItems(logs)
+	page.SetItems(service.ConversationS3UploadViews(logs))
 	common.ApiSuccess(c, page)
 }
 

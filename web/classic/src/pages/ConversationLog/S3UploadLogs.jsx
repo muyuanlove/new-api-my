@@ -22,6 +22,7 @@ import {
   Button,
   Card,
   Input,
+  Progress,
   Space,
   Spin,
   Table,
@@ -68,50 +69,118 @@ function uploadStatusTag(status, t) {
   return <Tag color={cfg.color}>{cfg.text}</Tag>;
 }
 
-const S3UploadLogs = () => {
+function TransferProgress({ transfer }) {
+  const { t } = useTranslation();
+  if (!transfer) return '—';
+
+  const { confirmed, total, sent, phase, part, parts, attempt } = transfer;
+  let phaseLabel = phase;
+  const multipartControl = phase === 'initiating' || phase === 'completing';
+  if (phase === 'initiating') phaseLabel = t('Initiating multipart upload');
+  if (phase === 'completing')
+    phaseLabel = t(
+      'All parts confirmed; waiting for S3 to complete the object',
+    );
+  if (phase === 'sending') phaseLabel = t('Sending request body');
+  if (phase === 'waiting_response') phaseLabel = t('Waiting for S3 response');
+  if (phase === 'retrying') phaseLabel = t('Waiting to retry');
+  const confirmedLabel = t('S3 confirmed: {{confirmed}} / {{total}}', {
+    confirmed: formatBytes(confirmed),
+    total: formatBytes(total),
+  });
+
+  return (
+    <div className='flex flex-col gap-1 tabular-nums'>
+      <div>{confirmedLabel}</div>
+      {total > 0 && (
+        <Progress
+          aria-label={t('S3 confirmed progress')}
+          aria-valuetext={confirmedLabel}
+          percent={Math.min(100, Math.floor((confirmed / total) * 100))}
+          showInfo={false}
+        />
+      )}
+      {!multipartControl && (
+        <div>
+          {t('Current part passed to HTTP (not S3 confirmation): {{bytes}}', {
+            bytes: formatBytes(sent),
+          })}
+        </div>
+      )}
+      <div className='flex flex-wrap gap-x-3'>
+        {phaseLabel && <span>{phaseLabel}</span>}
+        {!multipartControl && part > 0 && parts > 0 && (
+          <span>{t('Part {{part}}/{{parts}}', { part, parts })}</span>
+        )}
+        {!multipartControl && attempt > 0 && (
+          <span>
+            {t('Attempt {{attempt}} · retries {{retries}}', {
+              attempt,
+              retries: attempt - 1,
+            })}
+          </span>
+        )}
+      </div>
+    </div>
+  );
+}
+
+const S3UploadLogs = ({ active = true }) => {
   const { t } = useTranslation();
   const [loading, setLoading] = useState(false);
   const [logs, setLogs] = useState([]);
   const [jobID, setJobID] = useState('');
-  const [page, setPage] = useState(1);
-  const [pageSize, setPageSize] = useState(50);
+  const [query, setQuery] = useState({ page: 1, pageSize: 50, jobID: '' });
+  const { page, pageSize } = query;
   const [total, setTotal] = useState(0);
 
-  const loadLogs = async (
-    nextPage = page,
-    nextPageSize = pageSize,
-    nextJobID = jobID,
-  ) => {
-    setLoading(true);
-    try {
-      const params = { p: nextPage, page_size: nextPageSize };
-      const trimmedJobID = (nextJobID || '').trim();
-      if (trimmedJobID) {
-        params.job_id = trimmedJobID;
-      }
-      const res = await API.get('/api/conversation_logs/s3_uploads', {
-        params,
-        disableDuplicate: true,
-      });
-      const { success, message, data } = res.data;
-      if (!success) {
-        showError(message);
-        return;
-      }
-      setLogs((data?.items || []).map((item) => ({ ...item, key: item.id })));
-      setPage(nextPage);
-      setPageSize(nextPageSize);
-      setTotal(data?.total || 0);
-    } catch (e) {
-      showError(e.message || t('加载 S3 上传记录失败'));
-    } finally {
-      setLoading(false);
-    }
-  };
-
   useEffect(() => {
-    loadLogs(1, pageSize, jobID);
-  }, []);
+    if (!active) return;
+    const controller = new AbortController();
+    let pending = false;
+    const load = async (background) => {
+      if (pending || document.hidden) return;
+      pending = true;
+      if (!background) setLoading(true);
+      try {
+        const params = { p: query.page, page_size: query.pageSize };
+        if (query.jobID) params.job_id = query.jobID;
+        const res = await API.get('/api/conversation_logs/s3_uploads', {
+          params,
+          disableDuplicate: true,
+          skipErrorHandler: true,
+          signal: controller.signal,
+        });
+        if (controller.signal.aborted) return;
+        const { success, message, data } = res.data;
+        if (!success) {
+          if (!background) showError(message);
+          return;
+        }
+        setLogs((data?.items || []).map((item) => ({ ...item, key: item.id })));
+        setTotal(data?.total || 0);
+      } catch (e) {
+        if (!background && !controller.signal.aborted)
+          showError(e.message || t('加载 S3 上传记录失败'));
+      } finally {
+        pending = false;
+        if (!background && !controller.signal.aborted) setLoading(false);
+      }
+    };
+    setLoading(false);
+    load(false);
+    const poll = () => load(true);
+    const timer = window.setInterval(poll, 10000);
+    document.addEventListener('visibilitychange', poll);
+    return () => {
+      controller.abort();
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', poll);
+    };
+  }, [active, query, t]);
+
+  const applyFilter = () =>
+    setQuery({ page: 1, pageSize, jobID: jobID.trim() });
 
   const copyObjectKey = async (value) => {
     if (!value) return;
@@ -155,6 +224,35 @@ const S3UploadLogs = () => {
       width: 110,
       align: 'right',
       render: (v) => formatBytes(v),
+    },
+    {
+      title: t('Transfer progress'),
+      dataIndex: 'transfer',
+      width: 320,
+      render: (transfer) => <TransferProgress transfer={transfer} />,
+    },
+    {
+      title: t('Upload speed (current attempt)'),
+      width: 170,
+      render: (_, { status, transfer }) => {
+        const rate = transfer?.upload_bytes_per_second;
+        return status === 'uploading' &&
+          transfer?.phase === 'sending' &&
+          Number.isFinite(rate) &&
+          rate >= 0
+          ? `${formatBytes(rate)}/s`
+          : '—';
+      },
+    },
+    {
+      title: t('Last heartbeat'),
+      width: 165,
+      render: (_, record) => formatTimestamp(record.transfer?.heartbeat),
+    },
+    {
+      title: t('Last progress'),
+      width: 165,
+      render: (_, record) => formatTimestamp(record.transfer?.last_progress),
     },
     {
       title: t('S3 Bucket'),
@@ -244,16 +342,14 @@ const S3UploadLogs = () => {
             <Input
               value={jobID}
               onChange={setJobID}
-              onEnterPress={() => loadLogs(1, pageSize, jobID)}
+              onEnterPress={applyFilter}
               placeholder='Job ID'
               style={{ width: 220 }}
             />
-            <Button onClick={() => loadLogs(1, pageSize, jobID)}>
-              {t('筛选')}
-            </Button>
+            <Button onClick={applyFilter}>{t('筛选')}</Button>
             <Button
               icon={<IconRefresh />}
-              onClick={() => loadLogs(page, pageSize, jobID)}
+              onClick={() => setQuery({ ...query })}
               loading={loading}
             >
               {t('刷新')}
@@ -273,11 +369,12 @@ const S3UploadLogs = () => {
               total,
               pageSizeOpts: [20, 50, 100],
               showSizeChanger: true,
-              onPageChange: (nextPage) => loadLogs(nextPage, pageSize, jobID),
+              onPageChange: (nextPage) =>
+                setQuery({ ...query, page: nextPage }),
               onPageSizeChange: (nextPageSize) =>
-                loadLogs(1, nextPageSize, jobID),
+                setQuery({ ...query, page: 1, pageSize: nextPageSize }),
             }}
-            scroll={{ x: 1700 }}
+            scroll={{ x: 2860 }}
             empty={t('暂无 S3 上传记录')}
           />
         </Spin>

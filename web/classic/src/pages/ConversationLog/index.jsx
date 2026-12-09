@@ -428,6 +428,7 @@ const ConversationLog = () => {
   const s3Revision = useRef(0);
   const rotationRequest = useRef(0);
   const filterFormRef = useRef();
+  const [activeTab, setActiveTab] = useState('records');
   const [summaryLoading, setSummaryLoading] = useState(false);
   const [tableLoading, setTableLoading] = useState(false);
   const [settingsSaving, setSettingsSaving] = useState(false);
@@ -1566,7 +1567,7 @@ const ConversationLog = () => {
             }
           />
         )}
-      <Tabs type='line' defaultActiveKey='records'>
+      <Tabs type='line' activeKey={activeTab} onChange={setActiveTab}>
         <Tabs.TabPane tab={t('会话日志')} itemKey='records'>
           <div className='flex flex-col gap-3'>
             <div className='grid grid-cols-1 xl:grid-cols-[minmax(0,2fr)_minmax(320px,1fr)] gap-3'>
@@ -1829,7 +1830,7 @@ const ConversationLog = () => {
           <PartitionPanel />
         </Tabs.TabPane>
         <Tabs.TabPane tab={t('S3 上传记录')} itemKey='s3_uploads'>
-          <S3UploadLogs />
+          <S3UploadLogs active={activeTab === 's3_uploads'} />
         </Tabs.TabPane>
         <Tabs.TabPane tab={t('分片导出任务')} itemKey='export_jobs'>
           <ExportJobs

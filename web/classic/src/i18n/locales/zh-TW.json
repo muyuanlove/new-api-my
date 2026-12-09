@@ -3994,6 +3994,20 @@
     "Conversation capture paused by capacity protection": "容量保護已暫停對話擷取",
     "Capacity statistics are unavailable. New capture and write admission are paused until statistics recover; exports and backups continue.": "無法讀取容量統計。暫停接收新的擷取和寫入，直到統計恢復；匯出及備份繼續執行。",
     "Storage {{used}} / {{limit}}. New capture and write admission are paused; exports and backups continue. Capture resumes after cleanup reduces usage below the limit. Cached statistics and accepted in-flight writes can exceed this soft watermark.": "儲存用量 {{used}} / {{limit}}。已暫停接收新的擷取和寫入，匯出及備份繼續執行。清理使用量低於上限後恢復擷取。統計快取和已接收的在途寫入可能使實際用量超出此軟水位。",
-    "Reclassify unexported valid records that fail session admission as non-compliant. This does not mark them exported or allow automatic partition cleanup. The operation is idempotent.": "將未匯出且不滿足對話准入條件的合規記錄重新歸類為不合規。此操作不會將其標記為已匯出，也不會使其可被自動分區清理。操作冪等，可重複執行。"
+    "Reclassify unexported valid records that fail session admission as non-compliant. This does not mark them exported or allow automatic partition cleanup. The operation is idempotent.": "將未匯出且不滿足對話准入條件的合規記錄重新歸類為不合規。此操作不會將其標記為已匯出，也不會使其可被自動分區清理。操作冪等，可重複執行。",
+    "S3 confirmed: {{confirmed}} / {{total}}": "S3 已確認：{{confirmed}} / {{total}}",
+    "S3 confirmed progress": "S3 已確認進度",
+    "Current part passed to HTTP (not S3 confirmation): {{bytes}}": "目前分片已交給 HTTP（不代表 S3 已確認）：{{bytes}}",
+    "Part {{part}}/{{parts}}": "分片 {{part}}/{{parts}}",
+    "Attempt {{attempt}} · retries {{retries}}": "第 {{attempt}} 次嘗試 · 已重試 {{retries}} 次",
+    "Transfer progress": "傳輸進度",
+    "Upload speed (current attempt)": "上傳速度（本次嘗試）",
+    "Last heartbeat": "最近心跳",
+    "Last progress": "最近進展",
+    "Initiating multipart upload": "正在初始化分段上傳",
+    "All parts confirmed; waiting for S3 to complete the object": "所有分段均已確認，等待 S3 完成物件合併",
+    "Sending request body": "正在傳送請求內容",
+    "Waiting for S3 response": "等待 S3 回應",
+    "Waiting to retry": "等待重試"
   }
 }
