@@ -501,7 +501,7 @@ func runConversationLogPartitionMaintenance(ctx context.Context) {
 	if _, err := model.CreateConversationLogFuturePartitions(common.GetTimestamp(), setting.PartitionAheadHours); err != nil {
 		common.SysError("conversation log partition pre-create failed: " + err.Error())
 	}
-	// 2. Drop fully-exported partitions older than the partition retain horizon.
+	// 2. Drop expired partitions with no rows protected by the retention policy.
 	// This is HOURS, not retention_days: once exported to S3, PG is just a short
 	// buffer, so high-volume ingest must reclaim within hours or the disk fills.
 	retainHours := setting.PartitionRetainHours
@@ -512,11 +512,11 @@ func runConversationLogPartitionMaintenance(ctx context.Context) {
 	if dropped, err := model.DropExportedConversationLogPartitions(ctx, cutoff, ConversationValidationValid); err != nil {
 		common.SysError("conversation log partition drop failed: " + err.Error())
 	} else if dropped > 0 {
-		common.SysLog(fmt.Sprintf("dropped %d fully-exported conversation log partition(s)", dropped))
+		common.SysLog(fmt.Sprintf("retention: dropped %d expired conversation log partition(s)", dropped))
 	}
 	// 3. High-watermark safety valve: if the table exceeds MaxStorageGB (e.g.
 	// during a traffic spike that outpaces the time-based retain), drop the
-	// oldest fully-exported partitions until back under the limit. Same safety
+	// oldest fully-exported partitions until back under the limit. Strict safety
 	// gate — un-exported data is never dropped.
 	if setting.MaxStorageGB > 0 {
 		maxBytes := int64(setting.MaxStorageGB) << 30

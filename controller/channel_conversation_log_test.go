@@ -120,3 +120,41 @@ func TestNormalizeChannelConversationLogSettingPreservesUnchangedJSON(t *testing
 		require.Equal(t, settings, channel.OtherSettings)
 	}
 }
+
+func TestPartitionDiscardRequiresSuccessfulSettingsSave(t *testing.T) {
+	setupTaskPluginBindChannelTest(t)
+	const key = "partition_discard_rejected"
+	previous := conversation_log_setting.GetSetting().PartitionDiscardRejected
+	previousOptions := common.OptionMap
+	common.OptionMap = make(map[string]string)
+	t.Cleanup(func() {
+		common.OptionMap = previousOptions
+		updateChannelConversationLogTestSettings(t, map[string]string{key: fmt.Sprint(previous)})
+	})
+	updateChannelConversationLogTestSettings(t, map[string]string{key: "false"})
+
+	save := func(payload string, success, enabled bool) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodPut, "/api/conversation_logs/settings", strings.NewReader(payload))
+		UpdateConversationLogSettings(c)
+		var response struct {
+			Success bool `json:"success"`
+		}
+		require.NoError(t, common.Unmarshal(w.Body.Bytes(), &response))
+		require.Equal(t, success, response.Success, w.Body.String())
+		require.Equal(t, enabled, conversation_log_setting.GetSetting().PartitionDiscardRejected)
+	}
+
+	// Valid JSON alone cannot arm the policy: first simulate a persistence failure.
+	save(`{"partition_discard_rejected":true}`, false, false)
+	require.NoError(t, model.DB.AutoMigrate(&model.Option{}, &model.SystemTask{}))
+	save(`{"partition_discard_rejected":true,"partition_retain_hours":-1}`, false, false)
+	save(`{"partition_discard_rejected":true}`, true, true)
+	save(`{}`, true, true)
+	var option model.Option
+	require.NoError(t, model.DB.Where(&model.Option{Key: "conversation_log_setting." + key}).First(&option).Error)
+	require.Equal(t, "true", option.Value)
+	save(`{"partition_discard_rejected":false}`, true, false)
+}

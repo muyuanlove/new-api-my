@@ -129,6 +129,7 @@ const defaultSettings = {
   cross_session_tool_fill: true,
   retention_delete_unexported: false,
   capacity_delete_unexported: false,
+  partition_discard_rejected: false,
   capture_max_bytes_per_request: 16 * MiB,
   capture_global_max_bytes: 4096 * MiB,
   partition_ahead_hours: 6,
@@ -782,6 +783,10 @@ const ConversationLog = () => {
     }
   };
 
+  const partitionDiscardWarning = t(
+    'Off by default. Dropping an expired PostgreSQL partition permanently deletes its unexported invalid and non-compliant records without a backup. Any other unexported record still blocks the drop. This does not change capacity or row cleanup.',
+  );
+
   const updateUnexportedDeletion = (field, value, warning) => {
     // Form.Switch convert keeps user toggles off until explicit confirmation.
     // setValue in onOk bypasses convert and updates the confirmed form value.
@@ -914,7 +919,7 @@ const ConversationLog = () => {
     Modal.confirm({
       title: t('回填不合规记录'),
       content: t(
-        'Reclassify unexported valid records that fail session admission as non-compliant. This does not mark them exported or allow automatic partition cleanup. The operation is idempotent.',
+        'Reclassify unexported valid records that fail session admission as non-compliant. They remain unexported. If discarding rejected records is enabled, they may be lost when an expired PostgreSQL partition is dropped. Repeating this operation is safe.',
       ),
       okText: t('开始回填'),
       cancelText: t('取消'),
@@ -2093,7 +2098,7 @@ const ConversationLog = () => {
                     type='warning'
                     closeIcon={null}
                     description={t(
-                      'Automatic partition drops always preserve every unexported row, including invalid and non-compliant records, regardless of either dangerous cleanup switch.',
+                      'The server marks expired partitions eligible under the saved partition policy. Age and capacity row cleanup switches do not affect this decision.',
                     )}
                   />
                   <Row gutter={16}>
@@ -2230,7 +2235,7 @@ const ConversationLog = () => {
                         step={1}
                         suffix={t('小时')}
                         extraText={t(
-                          '仅分区模式生效：已导出的分区保留多少小时后 DROP 释放磁盘。高吞吐时按小时回收(数据已在S3),设太大会爆盘',
+                          'Hours after a partition ends before it can be dropped under the partition retention policy.',
                         )}
                         onChange={(value) =>
                           setSettings({
@@ -2242,6 +2247,25 @@ const ConversationLog = () => {
                     </Col>
                   </Row>
                   <Row gutter={16} className='mt-2'>
+                    <Col xs={24} sm={12} lg={8}>
+                      <Form.Switch
+                        field='partition_discard_rejected'
+                        convert={() => false}
+                        label={t(
+                          'Discard rejected records in expired PostgreSQL partitions',
+                        )}
+                        checkedText={t('开')}
+                        uncheckedText={t('关')}
+                        extraText={partitionDiscardWarning}
+                        onChange={(value) =>
+                          updateUnexportedDeletion(
+                            'partition_discard_rejected',
+                            value,
+                            partitionDiscardWarning,
+                          )
+                        }
+                      />
+                    </Col>
                     <Col xs={24} sm={12} lg={8}>
                       <Form.InputNumber
                         field='exported_local_max_gb'

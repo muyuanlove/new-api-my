@@ -339,6 +339,9 @@ type ConversationLogSetting struct {
 	// PartitionRetainHours is how many hours an already-exported partition is
 	// kept before being dropped (partition-mode disk reclaim horizon, in HOURS).
 	PartitionRetainHours int `json:"partition_retain_hours"`
+	// PartitionDiscardRejected permits age-based DROP to discard explicitly
+	// invalid/non_compliant rows without exporting them. Never used by size caps.
+	PartitionDiscardRejected bool `json:"partition_discard_rejected"`
 	// ExportedLocalMaxGB caps how much already-exported data lingers locally
 	// (GB). When fully-exported partitions exceed it, the oldest are dropped.
 	// 0 disables this trigger. Partition-mode only.

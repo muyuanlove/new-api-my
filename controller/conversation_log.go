@@ -237,6 +237,7 @@ func UpdateConversationLogSettings(c *gin.Context) {
 		PartitionIntervalMinutes            *int   `json:"partition_interval_minutes"`
 		PartitionMaintenanceIntervalMinutes *int   `json:"partition_maintenance_interval_minutes"`
 		PartitionRetainHours                *int   `json:"partition_retain_hours"`
+		PartitionDiscardRejected            *bool  `json:"partition_discard_rejected"`
 		ExportedLocalMaxGB                  *int   `json:"exported_local_max_gb"`
 		StatsCacheTTLSeconds                *int   `json:"stats_cache_ttl_seconds"`
 	}
@@ -593,6 +594,15 @@ func UpdateConversationLogSettings(c *gin.Context) {
 			return
 		}
 		if err := model.UpdateOption("conversation_log_setting.partition_maintenance_interval_minutes", strconv.Itoa(*req.PartitionMaintenanceIntervalMinutes)); err != nil {
+			common.ApiError(c, err)
+			return
+		}
+	}
+	// Do not arm destructive retention on a rejected request or failed DB write.
+	if req.PartitionDiscardRejected != nil {
+		if err := model.UpdateOptionsBulk(map[string]string{
+			"conversation_log_setting.partition_discard_rejected": strconv.FormatBool(*req.PartitionDiscardRejected),
+		}); err != nil {
 			common.ApiError(c, err)
 			return
 		}

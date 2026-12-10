@@ -409,6 +409,8 @@ function mockConversationSettings(initialSettings, capacity) {
 }
 
 const capacitySwitchLabel = 'Capacity cleanup may delete unexported data';
+const partitionSwitchLabel =
+  'Discard rejected records in expired PostgreSQL partitions';
 const capacityPausedTitle =
   'Conversation capture paused by capacity protection';
 
@@ -446,20 +448,49 @@ test('legacy age deletion does not enable capacity deletion, and cancelling capa
   });
 });
 
+test('enabling both row cleanup policies does not authorize discarding rejected partition rows, including after cancellation', async () => {
+  const writes = mockConversationSettings({
+    retention_delete_unexported: true,
+    capacity_delete_unexported: true,
+  });
+  render(<ConversationLog />);
+  fireEvent.click(await screen.findByRole('tab', { name: /采集配置/ }));
+  await waitFor(() =>
+    expect(
+      screen.getByRole('switch', { name: capacitySwitchLabel }),
+    ).toBeChecked(),
+  );
+  const toggle = screen.getByRole('switch', { name: partitionSwitchLabel });
+  expect(toggle).not.toBeChecked();
+  fireEvent.click(toggle);
+  const dialog = await screen.findByRole('dialog');
+  fireEvent.click(within(dialog).getByRole('button', { name: 'cancel' }));
+  fireEvent(dialog, new Event('webkitAnimationEnd', { bubbles: true }));
+  await waitFor(() =>
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument(),
+  );
+  expect(toggle).not.toBeChecked();
+  fireEvent.click(screen.getByRole('button', { name: /保存会话日志设置/ }));
+  await waitFor(() => expect(writes).toHaveLength(1));
+  expect(writes[0]).toMatchObject({
+    retention_delete_unexported: true,
+    capacity_delete_unexported: true,
+    partition_discard_rejected: false,
+  });
+});
+
 test.each([
-  [
-    'capacity_delete_unexported',
-    capacitySwitchLabel,
-    'retention_delete_unexported',
-  ],
-  [
-    'retention_delete_unexported',
-    '时间清理删除未导出数据',
-    'capacity_delete_unexported',
-  ],
+  ['capacity_delete_unexported', capacitySwitchLabel],
+  ['retention_delete_unexported', '时间清理删除未导出数据'],
+  ['partition_discard_rejected', partitionSwitchLabel],
 ])(
   'confirming %s persists only that switch and disabling needs no confirmation',
-  async (field, label, otherField) => {
+  async (field, label) => {
+    const defaults = {
+      retention_delete_unexported: false,
+      capacity_delete_unexported: false,
+      partition_discard_rejected: false,
+    };
     const writes = mockConversationSettings({ capture_enabled: false });
     render(<ConversationLog />);
     fireEvent.click(await screen.findByRole('tab', { name: /采集配置/ }));
@@ -473,6 +504,13 @@ test.each([
     fireEvent.click(toggle);
     const dialog = await screen.findByRole('dialog');
     expect(dialog).toHaveTextContent(/permanently deletes/);
+    if (field === 'partition_discard_rejected') {
+      expect(dialog).toHaveTextContent('expired PostgreSQL partition');
+      expect(dialog).toHaveTextContent('unexported invalid and non-compliant');
+      expect(dialog).toHaveTextContent(
+        'Any other unexported record still blocks',
+      );
+    }
     expect(toggle).not.toBeChecked();
     fireEvent.click(within(dialog).getByRole('button', { name: 'confirm' }));
     await waitFor(() => expect(toggle).toBeChecked());
@@ -482,7 +520,7 @@ test.each([
     );
     fireEvent.click(screen.getByRole('button', { name: /保存会话日志设置/ }));
     await waitFor(() => expect(writes).toHaveLength(1));
-    expect(writes[0]).toMatchObject({ [field]: true, [otherField]: false });
+    expect(writes[0]).toMatchObject({ ...defaults, [field]: true });
     await waitFor(() =>
       expect(
         screen.getByRole('button', { name: /保存会话日志设置/ }),
@@ -493,7 +531,7 @@ test.each([
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: /保存会话日志设置/ }));
     await waitFor(() => expect(writes).toHaveLength(2));
-    expect(writes[1]).toMatchObject({ [field]: false, [otherField]: false });
+    expect(writes[1]).toMatchObject(defaults);
   },
 );
 
@@ -571,28 +609,36 @@ test.each([
   },
 );
 
-test('an expired partition blocked by unexported invalid rows is not shown as about to be reclaimed', async () => {
-  api.defaults.adapter = async (config) =>
-    response(config, {
-      success: true,
-      data: {
-        partitioning_enabled: true,
-        now: 30000,
-        partitions: [
-          {
-            name: 'conversation_logs_p1000',
-            start_ts: 1000,
-            end_ts: 4600,
-            reclaim_at: 19000,
-            total: 1,
-            invalid: 1,
-            valid_pending: 0,
-            droppable: false,
-          },
-        ],
-      },
-    });
-  render(<PartitionPanel />);
-  expect((await screen.findAllByText('保留中')).length).toBeGreaterThan(0);
-  expect(screen.queryByText('即将回收')).not.toBeInTheDocument();
-});
+test.each([false, true])(
+  'an expired partition with rejected records follows server droppable=%s',
+  async (droppable) => {
+    api.defaults.adapter = async (config) =>
+      response(config, {
+        success: true,
+        data: {
+          partitioning_enabled: true,
+          now: 30000,
+          partitions: [
+            {
+              name: 'conversation_logs_p1000',
+              start_ts: 1000,
+              end_ts: 4600,
+              reclaim_at: 19000,
+              total: 1,
+              invalid: 1,
+              valid_pending: 0,
+              droppable,
+            },
+          ],
+        },
+      });
+    render(<PartitionPanel />);
+    if (droppable) {
+      expect(await screen.findByText('即将回收')).toBeInTheDocument();
+      expect(screen.queryByText('保留中')).not.toBeInTheDocument();
+    } else {
+      expect((await screen.findAllByText('保留中')).length).toBeGreaterThan(0);
+      expect(screen.queryByText('即将回收')).not.toBeInTheDocument();
+    }
+  },
+);

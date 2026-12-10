@@ -256,7 +256,7 @@ export default function PartitionPanel() {
             value={overview.droppable}
             color='var(--semi-color-tertiary)'
             hint={t(
-              'Automatic partition drops always preserve every unexported row, including invalid and non-compliant records, regardless of either dangerous cleanup switch.',
+              'The server marks expired partitions eligible under the saved partition policy. Age and capacity row cleanup switches do not affect this decision.',
             )}
           />
           <StatCard
@@ -417,11 +417,11 @@ function PartitionCard({ p, segments, status, current, now, t }) {
       </Tooltip>
     );
   } else if (!p.droppable) {
-    // The server safety gate includes unexported rows of every validation status.
+    // Use the server decision rather than inferring eligibility from the counts.
     reclaimInfo = (
       <Tooltip
         content={t(
-          'Automatic partition drops always preserve every unexported row, including invalid and non-compliant records, regardless of either dangerous cleanup switch.',
+          'The server marks expired partitions eligible under the saved partition policy. Age and capacity row cleanup switches do not affect this decision.',
         )}
       >
         <span>
@@ -432,7 +432,7 @@ function PartitionCard({ p, segments, status, current, now, t }) {
       </Tooltip>
     );
   } else {
-    // Past retention and clean — next maintenance tick will DROP it.
+    // Eligible at the last refresh; maintenance rechecks before dropping.
     reclaimInfo = (
       <Text style={{ color: 'var(--semi-color-success)' }} size='small'>
         {t('即将回收')}

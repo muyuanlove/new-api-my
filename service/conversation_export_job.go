@@ -890,10 +890,8 @@ func executeExportJob(ctx context.Context, job *model.ConversationExportJob) err
 		deleteExpected = state.processedIDCount
 	}
 
-	// Under partitioning, disk is reclaimed by dropping whole fully-exported
-	// partitions, not by row DELETE. Records are still marked exported above
-	// (line ~818) so the partition maintenance can detect when a partition is
-	// fully exported; we just skip the per-record DELETE here.
+	// Under partitioning, maintenance reclaims disk by dropping eligible whole
+	// partitions. Successful export is still marked above; skip row DELETE here.
 	if job.DeleteAfterExport && deleteExpected > 0 && !model.ConversationLogPartitioningActive() {
 		deleteProgressLabel := "deleting processed source records"
 		updateJobDeleteProgress(job.JobId, deleteProgressLabel, 0, deleteExpected)
@@ -911,7 +909,7 @@ func executeExportJob(ctx context.Context, job *model.ConversationExportJob) err
 	var deletedInvalid int64
 	// Reclaim only already-exported invalid records. Rejected/unexported source
 	// records are not backed up merely because another export succeeded. Under
-	// partitioning they also pin their partition until explicitly removed.
+	// partitioning, only the separate expired-partition policy may discard them.
 	if job.DeleteAfterExport && strings.TrimSpace(job.Trigger) == "auto" && !model.ConversationLogPartitioningActive() {
 		updateJobProgress(job.JobId, map[string]interface{}{
 			"progress": "deleting invalid source records",

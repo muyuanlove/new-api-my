@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/setting/config"
+	"github.com/QuantumNous/new-api/setting/conversation_log_setting"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -423,6 +425,102 @@ func TestPartitionIntegration(t *testing.T) {
 			assert.Equal(t, 1, dropped)
 		})
 	}
+
+	t.Run("discard_rejected_only_after_physical_window", func(t *testing.T) {
+		cfg := config.GlobalConfig.Get("conversation_log_setting").(*conversation_log_setting.ConversationLogSetting)
+		require.False(t, cfg.PartitionDiscardRejected, "discard must be opt-in")
+		saved := *cfg
+		t.Cleanup(func() { *cfg = saved })
+		cfg.PartitionRetainHours = 4
+		cfg.PartitionIntervalMinutes = 1 // all the existing physical partitions below are wider
+		cutoff := now - 4*3600
+		add := func(start int64, status any, export any, offset int64) {
+			t.Helper()
+			mustExec(t, db, sprintfPartition(start))
+			require.NoError(t, db.Exec(`INSERT INTO conversation_logs
+				(created_at, validation_status, exported_at) VALUES (?, ?, ?)`, start+offset, status, export).Error)
+		}
+		oldest := partitionHourStart(now) - 800*3600
+		for i, status := range []any{"valid", nil, "", "unknown"} {
+			start := oldest + int64(i)*3600
+			add(start, "invalid", nil, 1)
+			add(start, status, -1, 3590) // must pin same physical child even in a different 1-min bucket
+		}
+		var reclaimable []int64
+		for i := range maxDiscardRejectedDropsPerPass + 1 {
+			start := oldest + int64(10+i)*3600
+			reclaimable = append(reclaimable, start)
+			add(start, "invalid", -1, 5)
+			add(start, "non_compliant", nil, 3590)
+			add(start, "valid", now, 10)
+		}
+		// A historical hourly child straddles the age cutoff. Neither changing
+		// interval to 1 minute nor its old start makes its younger tail eligible.
+		wide := cutoff - 1800
+		add(wide, "non_compliant", 0, 3590)
+		// Unsupported/default bounds cannot establish expiration, even on a
+		// relation with a syntactically valid generated name.
+		unknownName := partitionNameForStart(1)
+		mustExec(t, db, fmt.Sprintf("CREATE TABLE %s PARTITION OF conversation_logs DEFAULT", unknownName))
+		require.NoError(t, db.Exec(`INSERT INTO conversation_logs
+			(created_at, validation_status, exported_at) VALUES (10, 'invalid', 0)`).Error)
+
+		require.NoError(t, db.AutoMigrate(&ConversationExportJob{}))
+		job := &ConversationExportJob{JobId: "partition-retention-failed-backup", Status: ConversationExportJobStatusFailed, S3Upload: true}
+		require.NoError(t, db.Create(job).Error)
+		t.Cleanup(func() { require.NoError(t, db.Delete(job).Error) })
+
+		runAge := func() int {
+			t.Helper()
+			dropped, err := DropExportedConversationLogPartitions(context.Background(), cutoff, "valid")
+			require.NoError(t, err)
+			return dropped
+		}
+		assert.Zero(t, runAge(), "strict default protects even rejected-only partitions")
+		cfg.PartitionDiscardRejected = true
+		for _, cleanup := range cleanups[1:] {
+			dropped, err := cleanup.run(context.Background())
+			require.NoError(t, err)
+			assert.Zero(t, dropped, "%s cannot use the age opt-in", cleanup.name)
+		}
+		overview, err := GetConversationLogPartitionStats()
+		require.NoError(t, err)
+		byName := make(map[string]ConversationLogPartitionInfo)
+		for _, part := range overview.Partitions {
+			byName[part.Name] = part
+		}
+		require.Len(t, byName, 4+len(reclaimable)+2)
+		for _, start := range reclaimable {
+			p := byName[partitionNameForStart(start)]
+			assert.True(t, p.Droppable)
+			assert.Equal(t, int64(3), p.Total)
+		}
+		for i := range 4 {
+			p := byName[partitionNameForStart(oldest+int64(i)*3600)]
+			assert.False(t, p.Droppable)
+			assert.Equal(t, int64(2), p.Total)
+		}
+		p := byName[partitionNameForStart(wide)]
+		assert.Equal(t, wide+3600, p.EndTs)
+		assert.Equal(t, int64(1), p.NonCompliant)
+		assert.False(t, p.Droppable)
+		assert.False(t, byName[unknownName].Droppable)
+		assert.Zero(t, byName[unknownName].ReclaimAt)
+		assert.Equal(t, maxDiscardRejectedDropsPerPass, runAge(), "protected oldest partitions must not starve reclamation")
+		var remaining int64
+		require.NoError(t, db.Table(partitionNameForStart(reclaimable[len(reclaimable)-1])).Count(&remaining).Error)
+		assert.Equal(t, int64(3), remaining, "newest eligible slot waits for next pass")
+		assert.Equal(t, 1, runAge())
+		assert.Zero(t, runAge())
+		for i := range 4 {
+			require.NoError(t, db.Table(partitionNameForStart(oldest+int64(i)*3600)).Count(&remaining).Error)
+			assert.Equal(t, int64(2), remaining)
+		}
+		for _, name := range []string{unknownName, partitionNameForStart(wide)} {
+			require.NoError(t, db.Table(name).Count(&remaining).Error)
+			assert.Equal(t, int64(1), remaining)
+		}
+	})
 
 }
 
