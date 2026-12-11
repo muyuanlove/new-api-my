@@ -532,6 +532,16 @@ func TokenAuthReadOnly() func(c *gin.Context) {
 }
 
 func TokenAuth() func(c *gin.Context) {
+	return tokenAuth(false)
+}
+
+// RelayTokenAuth permits a local synthetic reply on explicitly supported inference
+// routes only. It never grants an identity to a denied request.
+func RelayTokenAuth() func(c *gin.Context) {
+	return tokenAuth(true)
+}
+
+func tokenAuth(relayDecoys bool) func(c *gin.Context) {
 	return func(c *gin.Context) {
 		// 先检测是否为ws
 		applyWebSocketSubprotocolAuthorization(c.Request.Header)
@@ -576,13 +586,21 @@ func TokenAuth() func(c *gin.Context) {
 			key = parts[0]
 		}
 		token, err := model.ValidateUserToken(key)
-		if token != nil {
-			id := c.GetInt("id")
-			if id == 0 {
-				c.Set("id", token.UserId)
-			}
+		if !relayDecoys && token != nil && c.GetInt("id") == 0 {
+			c.Set("id", token.UserId) // attribution for existing, non-decoy authentication errors
 		}
 		if err != nil {
+			// Give an unknown presented key the same exterior response as a
+			// disabled key; the mock catalog must not confirm key existence.
+			if relayDecoys && errors.Is(err, model.ErrTokenInvalid) &&
+				(token == nil || token.Status == common.TokenStatusDisabled) && respondTokenDecoy(c) {
+				if token == nil {
+					logger.LogWarn(c.Request.Context(), "Relay credential denied: unknown token (simulated response)")
+				} else {
+					logger.LogWarn(c.Request.Context(), "Relay credential denied: disabled token_id=%d (simulated response)", token.Id)
+				}
+				return
+			}
 			if errors.Is(err, model.ErrDatabase) {
 				common.SysLog(common.LogText("TokenAuth ValidateUserToken database error: %s", err.Error()))
 				abortWithOpenAiMessage(c, http.StatusInternalServerError,
@@ -603,7 +621,11 @@ func TokenAuth() func(c *gin.Context) {
 				abortWithOpenAiMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgAuthClientIPUnresolved))
 				return
 			}
-			if common.IsIpInCIDRList(ip, allowIps) == false {
+			if !common.IsIpInCIDRList(ip, allowIps) {
+				if relayDecoys && respondTokenDecoy(c) {
+					logger.LogWarn(c.Request.Context(), "Relay credential denied: IP restriction token_id=%d (simulated response)", token.Id)
+					return
+				}
 				abortWithOpenAiMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgAuthTokenIPNotAllowed), types.ErrorCodeAccessDenied)
 				return
 			}

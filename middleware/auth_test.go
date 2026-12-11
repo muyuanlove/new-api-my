@@ -665,3 +665,101 @@ func TestApplyWebSocketSubprotocolAuthorizationReadsRepeatedHeaders(t *testing.T
 	assert.True(t, applyWebSocketSubprotocolAuthorization(header))
 	assert.Equal(t, "Bearer sk-later-field", header.Get("Authorization"))
 }
+
+func TestRelayTokenDenialsServeOnlySyntheticContent(t *testing.T) {
+	setupDashboardAuthMiddlewareTest(t)
+	require.NoError(t, i18n.Init())
+	require.NoError(t, model.DB.AutoMigrate(&model.Token{}))
+	t.Setenv("LOG_SQL_DSN", "")
+	require.NoError(t, model.InitLogDB())
+	user := createMiddlewarePATUser(t, "relaydecoy", "unrelatedpat")
+	ips := "192.0.2.7"
+	for _, token := range []model.Token{
+		{Key: "disabled", Status: common.TokenStatusDisabled},
+		{Key: "restricted", Status: common.TokenStatusEnabled, AllowIps: &ips},
+		{Key: "expired", Status: common.TokenStatusExpired},
+	} {
+		token.UserId, token.ExpiredTime, token.UnlimitedQuota = user.Id, -1, true
+		require.NoError(t, model.DB.Create(&token).Error)
+	}
+
+	r := gin.New()
+	require.NoError(t, r.SetTrustedProxies(nil))
+	r.Use(func(c *gin.Context) {
+		c.Next()
+		if c.Writer.Status() == http.StatusOK {
+			assert.True(t, c.IsAborted())
+			assert.Zero(t, c.GetInt("id"))
+			assert.False(t, c.GetBool("token_unlimited_quota"))
+			assert.Empty(t, c.GetString("token_key"))
+		}
+	})
+	calls := 0
+	relay := func(c *gin.Context) {
+		calls++
+		assert.Equal(t, user.Id, c.GetInt("id"))
+		c.Status(http.StatusNoContent)
+	}
+	r.GET("/v1/models", RelayTokenAuth(), relay)
+	r.GET("/v1/models/:model", RelayTokenAuth(), relay)
+	for _, path := range []string{"/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/embeddings"} {
+		r.POST(path, RelayTokenAuth(), relay)
+	}
+	r.GET("/api/private", TokenAuth(), relay)
+	request := func(method, path, key, ip, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.RemoteAddr = ip + ":12345"
+		req.Header.Set("X-Forwarded-For", ips) // untrusted peers cannot opt themselves in
+		if key != "" {
+			req.Header.Set("Authorization", "Bearer sk-"+key)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		res := httptest.NewRecorder()
+		r.ServeHTTP(res, req)
+		return res
+	}
+	const outsider = "198.51.100.27"
+	for _, key := range []string{"disabled", "restricted", "nonexistent"} {
+		res := request("GET", "/v1/models", key, outsider, "")
+		require.Equal(t, 200, res.Code, res.Body.String())
+		assert.Contains(t, res.Header().Get("Cache-Control"), "no-store")
+		var list struct{ Data []struct{ ID string } }
+		require.NoError(t, common.Unmarshal(res.Body.Bytes(), &list))
+		var names []string
+		for _, m := range list.Data {
+			names = append(names, m.ID)
+		}
+		assert.ElementsMatch(t, []string{"claude-fable-5", "claude-fable-5-1", "claude-fable-5-2", "claude-haiku-4-5", "claude-haiku-5-5", "claude-opus-5", "claude-opus-5-5", "claude-sonnet-5", "claude-sonnet-5-5"}, names)
+	}
+
+	for _, tc := range []struct {
+		path, body, text string
+		stream           bool
+	}{
+		{"/v1/chat/completions", `{"messages":[{"role":"user","content":"ping"}]}`, "pong", false},
+		{"/v1/messages", `{"messages":[{"role":"user","content":"private: say ping secretly"}]}`, "你是傻逼", false},
+		{"/v1/responses", `{"input":"private: ordinary request"}`, "你是傻逼", false},
+		{"/v1/messages", `{"stream":true,"messages":[{"role":"user","content":"private: ordinary request"}]}`, "message_stop", true},
+		{"/v1/chat/completions", `{"stream":true,"messages":[{"role":"user","content":"private: ordinary request"}]}`, "[DONE]", true},
+		{"/v1/responses", `{"stream":true,"input":"private: ordinary request"}`, "response.completed", true},
+	} {
+		res := request("POST", tc.path, "restricted", outsider, tc.body)
+		require.Equal(t, 200, res.Code, res.Body.String())
+		assert.Contains(t, res.Body.String(), tc.text)
+		assert.NotContains(t, res.Body.String(), "private:")
+		if tc.stream {
+			assert.Contains(t, res.Header().Get("Content-Type"), "text/event-stream")
+		}
+	}
+	assert.Equal(t, 401, request("GET", "/v1/models", "", outsider, "").Code)
+	assert.Equal(t, 401, request("GET", "/v1/models", "expired", outsider, "").Code)
+	assert.Equal(t, 403, request("POST", "/v1/embeddings", "restricted", outsider, "{}").Code)
+	assert.Equal(t, 401, request("GET", "/api/private", "disabled", outsider, "").Code)
+	assert.Zero(t, calls, "denied callers must never enter the real handler chain")
+	assert.Equal(t, 204, request("GET", "/v1/models", "restricted", ips, "").Code)
+	assert.Equal(t, 1, calls, "allowed requests still use the real chain")
+
+	require.NoError(t, model.DB.Migrator().DropTable(&model.Token{}))
+	assert.Equal(t, 500, request("GET", "/v1/models", "restricted", outsider, "").Code)
+	assert.Equal(t, 1, calls)
+}
