@@ -10,6 +10,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/setting/conversation_log_setting"
+	"github.com/tidwall/sjson"
 )
 
 var conversationExportLogSelectColumns = []string{
@@ -18,6 +19,7 @@ var conversationExportLogSelectColumns = []string{
 	"session_id_confidence",
 	"provider",
 	"model_name",
+	"upstream_model_name",
 	"relay_format",
 	"final_request_format",
 	"request_path",
@@ -368,6 +370,13 @@ func (p *conversationExportPreparedLog) EffectiveRequestBody() string {
 		p.log.ClientRequestBody,
 		p.log.UpstreamRequestBody,
 	)
+	// The strict six-field API export has no URL. Preserve the route model
+	// in the export copy only, without re-encoding unrelated JSON numbers.
+	if name := geminiRouteModel(p.log); name != "" && p.parsed.Request != nil && strings.TrimSpace(asString(p.parsed.Request["model"])) == "" {
+		if body, err := sjson.Set(p.effectiveRequestBody, "model", name); err == nil {
+			p.effectiveRequestBody = body
+		}
+	}
 	p.effectiveBuilt = true
 	return p.effectiveRequestBody
 }

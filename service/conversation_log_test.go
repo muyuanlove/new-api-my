@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -915,6 +917,83 @@ func TestRecordConversationLogPreservesRelaykitPayloadAndScopedUsage(t *testing.
 	assert.Equal(t, "tiered_expr", metadata["billing_mode"])
 	assert.Equal(t, map[string]any{"channel_id": float64(3)}, metadata["admin_info"])
 	assert.Equal(t, map[string]any{"source": "merge-test"}, metadata["root_info"])
+}
+
+func TestGeminiTrainingCaptureAndExport(t *testing.T) {
+	setupConversationExportJobTestDB(t)
+	restoreConversationLogTestSettings(t)
+	oldStore := common.ConversationLogStoreConfigured
+	oldRules := conversation_log_setting.GetSetting().APIHijackEnforceSessionRules
+	t.Cleanup(func() {
+		common.ConversationLogStoreConfigured = oldStore
+		updateConversationLogTestSettings(t, map[string]string{"api_hijack_enforce_session_rules": strconv.FormatBool(oldRules)})
+	})
+	common.ConversationLogStoreConfigured = true
+	updateConversationLogTestSettings(t, map[string]string{"capture_enabled": "true", "async_write_enabled": "false", "api_hijack_enforce_session_rules": "true"})
+	waitConversationLogCapacityStatus(t)
+	const chat = `{"model":"google/gemini-2.5-pro","messages":[{"role":"user","content":"Weather?"},{"role":"assistant","tool_calls":[{"id":"call_1","type":"function","function":{"name":"weather","arguments":"{}"}}]},{"role":"tool","tool_call_id":"call_1","content":"sunny"}]}`
+	const native = `{"contents":[{"role":"user","parts":[{"text":"Weather?"}]},{"role":"model","parts":[{"functionCall":{"name":"weather","args":{}}}]},{"role":"user","parts":[{"functionResponse":{"name":"weather","response":{"answer":"sunny"}}}]}]}`
+	const reply = `{"choices":[{"message":{"role":"assistant","content":"Sunny."}}]}`
+	const stream = "data: " + `{"candidates":[{"content":{"parts":[{"text":"Sunny."}]}}]}` + "\n\n"
+	for _, tc := range []struct {
+		id, requested, upstream, body, response, rejection string
+	}{
+		{"compatible", "alias", "google/gemini-2.5-pro", chat, reply, ""},
+		{"converted", "alias", "gemini-2.5-flash", native, stream, ""},
+		{"not-gemini", "gemini-2.5-pro", "gpt-5", chat, reply, "filtered_by_data_kind"},
+		{"probe", "gemini-2.5-pro", "gemini-2.5-pro", `{"model":"gemini-2.5-pro","messages":[{"role":"user","content":"ping"}]}`, reply, "structured_tool_call_missing"},
+	} {
+		t.Run(tc.id, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			path := "/v1/chat/completions?stream=true"
+			c.Request = httptest.NewRequest(http.MethodPost, path, strings.NewReader(chat))
+			c.Request.Header.Set("Content-Type", "application/json")
+			c.Request.Header.Set("X-Session-Id", tc.id)
+			info := &relaycommon.RelayInfo{RelayFormat: types.RelayFormatOpenAI, RequestURLPath: path, ChannelMeta: &relaycommon.ChannelMeta{ChannelId: 3, UpstreamModelName: tc.upstream, ChannelOtherSettings: dto.ChannelOtherSettings{ConversationLogEnabled: true}}}
+			if tc.body == native {
+				info.FinalRequestRelayFormat = types.RelayFormatGemini
+				info.IsStream = true
+			}
+			t.Cleanup(func() { ReleaseConversationCapture(c, info); common.CleanupBodyStorage(c) })
+			StartConversationCapture(c, info)
+			require.NotNil(t, info.ConversationCapture)
+			relaycommon.SetConversationUpstreamRequest(info, []byte(tc.body))
+			info.ConversationCapture.AppendUpstreamResponseBody([]byte(tc.response))
+			RecordConversationLogAfterConsume(c, info, textQuotaSummary{}, &dto.Usage{}, tc.requested, model.NewLogOther())
+			var row model.ConversationLog
+			require.NoError(t, model.LOG_DB.Where("session_id = ?", tc.id).First(&row).Error)
+			if tc.rejection != "" {
+				require.Equal(t, ConversationValidationNonCompliant, row.ValidationStatus)
+				require.Contains(t, row.InvalidReason, tc.rejection)
+				return
+			}
+			require.Equal(t, ConversationValidationValid, row.ValidationStatus, row.InvalidReason)
+			if tc.body == native {
+				assert.NotContains(t, row.RequestBody, `"model":`)
+			}
+		})
+	}
+	dir := t.TempDir()
+	job := &model.ConversationExportJob{JobId: "gemini-training", Mode: conversation_log_setting.ExportModeAPIHijackJSONL, Status: model.ConversationExportJobStatusRunning, OutputDirectory: dir, ShardTargetBytes: 1 << 20, ShardMaxBytes: 1 << 20, Trigger: "manual", CreatedAt: common.GetTimestamp()}
+	require.NoError(t, model.CreateConversationExportJob(job))
+	require.NoError(t, executeExportJob(context.Background(), job))
+	data, err := os.ReadFile(filepath.Join(dir, "manifest.json"))
+	require.NoError(t, err)
+	var manifest TopManifest
+	require.NoError(t, common.Unmarshal(data, &manifest))
+	require.Len(t, manifest.Shards, 2)
+	got := map[string]string{}
+	for _, shard := range manifest.Shards {
+		require.Len(t, shard.DataFiles, 1)
+		var rec StrictAPIRecord
+		require.NoError(t, common.Unmarshal(readGzipBytes(t, filepath.Join(dir, shard.File)), &rec))
+		var req map[string]any
+		require.NoError(t, common.Unmarshal([]byte(rec.RequestBody), &req))
+		got[shard.DataFiles[0].Kind] = asString(req["model"])
+		assert.Contains(t, rec.ResponseBody, "Sunny.")
+		assert.Contains(t, rec.RequestBody, "weather")
+	}
+	assert.Equal(t, map[string]string{"gemini": "gemini-2.5-flash", "gemini_chat": "google/gemini-2.5-pro"}, got)
 }
 
 func TestConversationCaptureStoresChannelChatRegardlessOfProtocol(t *testing.T) {

@@ -643,12 +643,13 @@ func TestConversationDataKindForRecordsPreservesSessionIntegrity(t *testing.T) {
 }
 
 // TestConversationDataKindExportable pins the export-scope policy: only the
-// Responses, Messages and Gemini conversations are exportable; completions and
+// Responses, Messages and Gemini conversations are exportable; other completions and
 // unclassifiable ("mixed") traffic is dropped before reaching a shard.
 func TestConversationDataKindExportable(t *testing.T) {
 	require.True(t, conversationDataKindExportable(conversationDataKindResponses))
 	require.True(t, conversationDataKindExportable(conversationDataKindMessages))
 	require.True(t, conversationDataKindExportable(conversationDataKindGemini))
+	require.True(t, conversationDataKindExportable(conversationDataKindGeminiChat))
 	require.False(t, conversationDataKindExportable(conversationDataKindCompletions))
 	require.False(t, conversationDataKindExportable(conversationDataKindMixed))
 	require.False(t, conversationDataKindExportable("unknown"))

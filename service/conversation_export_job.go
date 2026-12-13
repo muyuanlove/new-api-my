@@ -48,6 +48,7 @@ const (
 	conversationDataKindResponses   = "responses"
 	conversationDataKindMessages    = "messages"
 	conversationDataKindGemini      = "gemini"
+	conversationDataKindGeminiChat  = "gemini_chat"
 	conversationDataKindCompletions = "completions"
 	conversationDataKindMixed       = "mixed"
 	conversationDataKindData        = "data"
@@ -821,7 +822,7 @@ func executeExportJob(ctx context.Context, job *model.ConversationExportJob) err
 		Mode:             job.Mode,
 		PackageFormat:    "jsonl.gz",
 		DataFilePath:     "conversation-logs-{mode}-{trigger}-{timestamp}-{job}-shard000N.jsonl.gz",
-		PathDescription:  "Each shard is one gzip-compressed JSONL file holding a single API entrypoint (responses, messages or gemini). Decompress it to read one API-format record per line; the shard's kind and data filename are listed in shards[].data_files.",
+		PathDescription:  "Each shard is one gzip-compressed JSONL file holding a single API entrypoint (responses, messages, gemini or gemini_chat). Decompress it to read one API-format record per line; the shard's kind and data filename are listed in shards[].data_files.",
 		CreatedAt:        job.CreatedAt,
 		FinishedAt:       common.GetTimestamp(),
 		ShardTargetBytes: job.ShardTargetBytes,
@@ -1569,7 +1570,7 @@ func (s *shardWriterState) closeCurrentShard(ctx context.Context) error {
 		legacySHA = dataFiles[0].SHA256
 	}
 
-	// Each shard holds a single data kind (responses, messages or gemini), so it is
+	// Each shard holds a single data kind (responses, messages, gemini or gemini_chat), so it is
 	// always delivered as a flat .jsonl.gz — never a multi-file .tar.gz.
 	outputPath := filepath.Join(s.outputDir, fileBase+".jsonl.gz")
 	tmpPath := filepath.Join(s.tmpDir, fileBase+".jsonl.gz")
@@ -1784,21 +1785,17 @@ func orderedConversationDataKinds() []string {
 		conversationDataKindResponses,
 		conversationDataKindMessages,
 		conversationDataKindGemini,
+		conversationDataKindGeminiChat,
 		conversationDataKindCompletions,
 		conversationDataKindMixed,
 	}
 }
 
 func normalizeConversationDataKind(kind string) string {
-	switch strings.ToLower(strings.TrimSpace(kind)) {
-	case conversationDataKindResponses:
-		return conversationDataKindResponses
-	case conversationDataKindGemini:
-		return conversationDataKindGemini
-	case conversationDataKindMessages:
-		return conversationDataKindMessages
-	case conversationDataKindCompletions:
-		return conversationDataKindCompletions
+	kind = strings.ToLower(strings.TrimSpace(kind))
+	switch kind {
+	case conversationDataKindResponses, conversationDataKindMessages, conversationDataKindGemini, conversationDataKindGeminiChat, conversationDataKindCompletions:
+		return kind
 	default:
 		return conversationDataKindMixed
 	}
@@ -1806,12 +1803,12 @@ func normalizeConversationDataKind(kind string) string {
 
 // conversationDataKindExportable reports whether a record/session of this kind
 // should be written to the export at all. Exports are currently restricted to
-// Responses, Messages and native Gemini conversations;
-// completions and unclassifiable ("mixed") traffic is dropped before it reaches
+// Responses, Messages, native Gemini and Gemini Chat Completions;
+// other completions and unclassifiable ("mixed") traffic is dropped before it reaches
 // a shard data file.
 func conversationDataKindExportable(kind string) bool {
 	switch normalizeConversationDataKind(kind) {
-	case conversationDataKindResponses, conversationDataKindMessages, conversationDataKindGemini:
+	case conversationDataKindResponses, conversationDataKindMessages, conversationDataKindGemini, conversationDataKindGeminiChat:
 		return true
 	default:
 		return false
@@ -1824,6 +1821,8 @@ func conversationDataKindLabel(kind string) string {
 		return "Responses"
 	case conversationDataKindGemini:
 		return "Gemini"
+	case conversationDataKindGeminiChat:
+		return "Gemini Chat Completions"
 	case conversationDataKindMessages:
 		return "Messages"
 	case conversationDataKindCompletions:
@@ -1847,6 +1846,7 @@ func mergeConversationDataKind(current, next string) string {
 }
 
 func conversationDataKindForPath(path string) string {
+	path, _, _ = strings.Cut(path, "?")
 	path = strings.ToLower(strings.TrimSpace(path))
 	switch {
 	case strings.Contains(path, "/v1/responses"):
@@ -1875,9 +1875,43 @@ func conversationDataKindForRelayFormat(format string) string {
 	}
 }
 
+// A client alias is not proof of the model that generated the answer.
+// Match only the chat endpoint and a Gemini model, never arbitrary completions.
+func isGeminiChatCompletion(log *model.ConversationLog) bool {
+	if log.RelayFormat != "openai" {
+		return false
+	}
+	path, _, _ := strings.Cut(log.RequestPath, "?")
+	if path != "/v1/chat/completions" && path != "/chat/completions" {
+		return false
+	}
+	name := strings.ToLower(firstNonEmpty(strings.TrimSpace(log.UpstreamModelName), strings.TrimSpace(log.ModelName)))
+	name = strings.TrimPrefix(name, "google/")
+	name = strings.TrimPrefix(name, "models/")
+	version, ok := strings.CutPrefix(name, "gemini-")
+	return ok && version != "" && !strings.Contains(version, "/") && !strings.HasPrefix(version, "embedding")
+}
+
+// Keep the entrypoint gate separate from path-based grouping: an unsupported
+// protocol must not become eligible through a path or a query string.
+func conversationEntryExportable(log *model.ConversationLog) bool {
+	if log.RelayFormat == "openai" {
+		return isGeminiChatCompletion(log)
+	}
+	return conversationDataKindExportable(conversationDataKindForRelayFormat(log.RelayFormat)) &&
+		conversationDataKindExportable(conversationDataKindForLog(log))
+}
+
 func conversationDataKindForLog(log *model.ConversationLog) string {
 	if log == nil {
 		return conversationDataKindMixed
+	}
+	if isGeminiChatCompletion(log) {
+		// Native conversions carry contents/candidates, not messages/choices.
+		if log.FinalRequestFormat == "gemini" {
+			return conversationDataKindGemini
+		}
+		return conversationDataKindGeminiChat
 	}
 	if kind := conversationDataKindForPath(log.RequestPath); kind != conversationDataKindMixed {
 		return kind
@@ -2477,16 +2511,18 @@ type sessionDedupEntry struct {
 }
 
 type sessionBucketRecord struct {
-	ID           int    `json:"id"`
-	SessionID    string `json:"session_id"`
-	Provider     string `json:"provider"`
-	RelayFormat  string `json:"relay_format,omitempty"`
-	FinalFormat  string `json:"final_request_format,omitempty"`
-	RequestPath  string `json:"request_path,omitempty"`
-	RequestBody  string `json:"request_body"`
-	ResponseBody string `json:"response_body"`
-	RequestTime  int64  `json:"request_time"`
-	ResponseTime int64  `json:"response_time"`
+	ID                int    `json:"id"`
+	SessionID         string `json:"session_id"`
+	Provider          string `json:"provider"`
+	ModelName         string `json:"model_name,omitempty"`
+	UpstreamModelName string `json:"upstream_model_name,omitempty"`
+	RelayFormat       string `json:"relay_format,omitempty"`
+	FinalFormat       string `json:"final_request_format,omitempty"`
+	RequestPath       string `json:"request_path,omitempty"`
+	RequestBody       string `json:"request_body"`
+	ResponseBody      string `json:"response_body"`
+	RequestTime       int64  `json:"request_time"`
+	ResponseTime      int64  `json:"response_time"`
 }
 
 type sessionBucketFile struct {
@@ -2633,7 +2669,7 @@ func sessionBucketIndex(sessionID string) int {
 }
 
 func sessionBucketRecordBytes(record sessionBucketRecord) int64 {
-	return int64(len(record.SessionID) + len(record.Provider) + len(record.RelayFormat) + len(record.FinalFormat) + len(record.RequestPath) + len(record.RequestBody) + len(record.ResponseBody) + 128)
+	return int64(len(record.SessionID) + len(record.Provider) + len(record.ModelName) + len(record.UpstreamModelName) + len(record.RelayFormat) + len(record.FinalFormat) + len(record.RequestPath) + len(record.RequestBody) + len(record.ResponseBody) + 128)
 }
 
 func conversationLogFromSessionBucketRecord(record sessionBucketRecord) *model.ConversationLog {
@@ -2641,6 +2677,8 @@ func conversationLogFromSessionBucketRecord(record sessionBucketRecord) *model.C
 		Id:                 record.ID,
 		SessionId:          record.SessionID,
 		Provider:           record.Provider,
+		ModelName:          record.ModelName,
+		UpstreamModelName:  record.UpstreamModelName,
 		RelayFormat:        record.RelayFormat,
 		FinalRequestFormat: record.FinalFormat,
 		RequestPath:        record.RequestPath,
@@ -2649,19 +2687,6 @@ func conversationLogFromSessionBucketRecord(record sessionBucketRecord) *model.C
 		RequestTime:        record.RequestTime,
 		ResponseTime:       record.ResponseTime,
 	}
-}
-
-func conversationDataKindForSessionBucketRecord(record sessionBucketRecord) string {
-	if kind := conversationDataKindForPath(record.RequestPath); kind != conversationDataKindMixed {
-		return kind
-	}
-	if kind := conversationDataKindForRelayFormat(record.RelayFormat); kind != conversationDataKindMixed {
-		return kind
-	}
-	if kind := conversationDataKindForRelayFormat(record.FinalFormat); kind != conversationDataKindMixed {
-		return kind
-	}
-	return conversationDataKindMixed
 }
 
 func newSessionExportSpool(tmpDir string) (*sessionExportSpool, error) {
@@ -2867,7 +2892,7 @@ func dedupeSessionSpool(ctx context.Context, metaPath string, summary *Conversat
 
 func streamSessionSpoolToShards(ctx context.Context, spool *sessionExportSpool, keep map[int64]struct{}, state *shardWriterState) error {
 	// Stream one data kind at a time so that all sessions of a given entrypoint
-	// (responses, messages, then gemini) land in contiguous shards. The spool is ordered
+	// (responses, messages, gemini, then gemini_chat) land in contiguous shards. The spool is ordered
 	// by session_id hash, so the two kinds are interleaved record-by-record; if we
 	// fed that order straight into appendLine, its "seal the shard whenever the
 	// kind changes" rule (each shard holds a single kind) would close a shard on
@@ -3113,16 +3138,18 @@ func writeSessionBuckets(ctx context.Context, query model.ConversationLogQuery, 
 			item := pl.item
 			pool.addTools(pl.tools)
 			record := sessionBucketRecord{
-				ID:           item.Id,
-				SessionID:    item.SessionId,
-				Provider:     item.Provider,
-				RelayFormat:  item.RelayFormat,
-				FinalFormat:  item.FinalRequestFormat,
-				RequestPath:  item.RequestPath,
-				RequestBody:  pl.requestBody,
-				ResponseBody: item.ResponseBody,
-				RequestTime:  item.RequestTime,
-				ResponseTime: item.ResponseTime,
+				ID:                item.Id,
+				SessionID:         item.SessionId,
+				Provider:          item.Provider,
+				ModelName:         item.ModelName,
+				UpstreamModelName: item.UpstreamModelName,
+				RelayFormat:       item.RelayFormat,
+				FinalFormat:       item.FinalRequestFormat,
+				RequestPath:       item.RequestPath,
+				RequestBody:       pl.requestBody,
+				ResponseBody:      item.ResponseBody,
+				RequestTime:       item.RequestTime,
+				ResponseTime:      item.ResponseTime,
 			}
 			if err := manager.append(record); err != nil {
 				return err
@@ -3250,7 +3277,8 @@ func readSessionBucketGroups(path string) (map[string]*sessionBucketGroup, error
 			group = &sessionBucketGroup{}
 			groups[record.SessionID] = group
 		}
-		group.dataKind = mergeConversationDataKind(group.dataKind, conversationDataKindForSessionBucketRecord(record))
+		log := conversationLogFromSessionBucketRecord(record)
+		group.dataKind = mergeConversationDataKind(group.dataKind, conversationDataKindForLog(log))
 		recordBytes := sessionBucketRecordBytes(record)
 		previousGroupBytes := group.approxBytes
 		group.approxBytes += recordBytes
@@ -3270,7 +3298,7 @@ func readSessionBucketGroups(path string) (map[string]*sessionBucketGroup, error
 		if retainedBucketBytes > sessionBucketMaxBufferedBytes {
 			return nil, fmt.Errorf("session bucket %s exceeds safety limit (%d bytes); lower auto-export threshold or increase bucket partitioning", filepath.Base(path), sessionBucketMaxBufferedBytes)
 		}
-		group.records = append(group.records, conversationLogFromSessionBucketRecord(record))
+		group.records = append(group.records, log)
 	}
 	return groups, nil
 }

@@ -429,7 +429,7 @@ func RecordConversationLogAfterConsume(ctx *gin.Context, relayInfo *relaycommon.
 	if !(validation.Exportable && len(reconstructionReasons) == 0 && !snapshot.Truncated) {
 		log.ValidationStatus = ConversationValidationInvalid
 		log.InvalidReason = strings.Join(validation.Reasons, ",")
-	} else if !conversationDataKindExportable(conversationDataKindForRelayFormat(log.RelayFormat)) || !conversationDataKindExportable(conversationDataKindForLog(log)) {
+	} else if !conversationEntryExportable(log) {
 		// Keep captured conversations outside the export contract in storage,
 		// without counting them as pending or marking them as backed up.
 		log.ValidationStatus = ConversationValidationNonCompliant
@@ -608,6 +608,15 @@ func cleanupConversationLogs(ctx context.Context) {
 	}
 }
 
+// Gemini generateContent requests may carry their only model identifier in
+// the URL, even when the client used a different protocol before conversion.
+func geminiRouteModel(log *model.ConversationLog) string {
+	if log.FinalRequestFormat != types.RelayFormatGemini && log.RelayFormat != types.RelayFormatGemini {
+		return ""
+	}
+	return firstNonEmpty(strings.TrimSpace(log.UpstreamModelName), strings.TrimSpace(log.ModelName))
+}
+
 func ValidateAPIRecord(log *model.ConversationLog) ConversationAPIValidation {
 	return validateAPIRecordParsed(log, parseConversationAPIRecordBodies(log))
 }
@@ -636,12 +645,7 @@ func validateAPIRecordParsed(log *model.ConversationLog, parsed conversationAPIR
 	}
 
 	if parsed.Request != nil {
-		result.HasModel = strings.TrimSpace(asString(parsed.Request["model"])) != ""
-		// Native Gemini names the model in the route, not in the JSON body.
-		// Use the model recorded by the relay without rewriting the payload.
-		if !result.HasModel && log.RelayFormat == string(types.RelayFormatGemini) {
-			result.HasModel = strings.TrimSpace(log.ModelName) != ""
-		}
+		result.HasModel = strings.TrimSpace(asString(parsed.Request["model"])) != "" || geminiRouteModel(log) != ""
 		if !result.HasModel {
 			result.Reasons = append(result.Reasons, "request_model_missing")
 		}
@@ -1530,7 +1534,9 @@ func buildSessionCandidateWithPool(sessionID string, records []*model.Conversati
 			provider = record.Provider
 		}
 		// Most recent non-empty model wins (records are sorted ascending by time).
-		if record.ModelName != "" {
+		if record.UpstreamModelName != "" && (record.Provider == "google" || isGeminiChatCompletion(record)) {
+			modelName = record.UpstreamModelName
+		} else if record.ModelName != "" {
 			modelName = record.ModelName
 		}
 		var request map[string]interface{}
