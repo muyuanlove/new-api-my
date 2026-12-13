@@ -1,10 +1,12 @@
 package controller
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
@@ -96,6 +98,19 @@ func GetConversationLogChartStats(c *gin.Context) {
 		days = v
 	}
 	stats, err := model.GetConversationLogChartStats(service.ConversationValidationValid, days*24*3600, 15)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccess(c, stats)
+}
+
+func GetConversationLogDailyStats(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+	days, _ := strconv.Atoi(c.Query("days"))
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+	stats, err := model.GetConversationDailyStats(ctx, common.GetTimestamp(), days)
 	if err != nil {
 		common.ApiError(c, err)
 		return

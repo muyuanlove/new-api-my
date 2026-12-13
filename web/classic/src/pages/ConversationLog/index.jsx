@@ -67,6 +67,7 @@ import {
 import ExportJobs from './ExportJobs';
 import S3UploadLogs from './S3UploadLogs';
 import MonitorPanel from './MonitorPanel';
+import DailyStats from './DailyStats';
 import PartitionPanel from './PartitionPanel';
 import S3AdditionalTargets from './S3AdditionalTargets';
 import { mergeS3FormValues, proxyIssue, singleS3Target } from './s3Settings';
@@ -1833,6 +1834,9 @@ const ConversationLog = () => {
               </Spin>
             </Modal>
           </div>
+        </Tabs.TabPane>
+        <Tabs.TabPane tab={t('Daily volumes')} itemKey='daily'>
+          <DailyStats active={activeTab === 'daily'} />
         </Tabs.TabPane>
         <Tabs.TabPane tab={t('运行监控')} itemKey='monitoring'>
           <MonitorPanel />

@@ -53,14 +53,24 @@ export function singleS3Target(s3, target = s3) {
   };
 }
 
-export function formatBytes(bytes) {
+export function formatBytes(bytes, { iec = false, locale } = {}) {
   if (!bytes || bytes <= 0) return '0 B';
-  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  const units = iec
+    ? ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB']
+    : ['B', 'KB', 'MB', 'GB', 'TB'];
   let value = Number(bytes);
   let idx = 0;
   while (value >= 1024 && idx < units.length - 1) {
     value /= 1024;
     idx += 1;
+  }
+  if (iec) {
+    const digits = idx === 0 ? 0 : 2;
+    const size = value.toLocaleString(locale, {
+      minimumFractionDigits: digits,
+      maximumFractionDigits: digits,
+    });
+    return `${size} ${units[idx]}`;
   }
   return `${value.toFixed(value >= 100 || idx === 0 ? 0 : 2)} ${units[idx]}`;
 }

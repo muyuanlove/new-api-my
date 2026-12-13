@@ -12,7 +12,7 @@ type ConversationS3UploadLog struct {
 	CreatedAt  int64 `json:"created_at" gorm:"bigint;index"`
 	UpdatedAt  int64 `json:"updated_at" gorm:"bigint"`
 	StartedAt  int64 `json:"started_at" gorm:"bigint;default:0"`
-	FinishedAt int64 `json:"finished_at" gorm:"bigint;default:0"`
+	FinishedAt int64 `json:"finished_at" gorm:"bigint;index;default:0"`
 
 	JobId         string `json:"job_id" gorm:"type:varchar(64);index"`
 	Status        string `json:"status" gorm:"type:varchar(16);index;default:'pending'"`

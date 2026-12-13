@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -79,6 +80,44 @@ func useLogExportDatabases(t *testing.T, mainDB *gorm.DB, logDB *gorm.DB, mainTy
 		common.SetDatabaseTypes(previousMain, previousLog)
 		common.RedisEnabled, common.MemoryCacheEnabled = previousRedis, previousMemory
 	})
+}
+
+func TestDeleteExportJobPreservesFilesWhenDailyAccountingFails(t *testing.T) {
+	db, _ := newAuditTestDatabase(t, "sqlite", "")
+	useLogExportDatabases(t, db, db, common.DatabaseTypeSQLite, common.DatabaseTypeSQLite)
+	require.NoError(t, db.AutoMigrate(&model.ConversationExportJob{}))
+	job := &model.ConversationExportJob{
+		JobId: "archive-before-unlink", OutputDirectory: t.TempDir(), Status: model.ConversationExportJobStatusCompleted,
+		S3Upload: true, FinishedAt: common.GetTimestamp(), CompressedBytes: 123,
+	}
+	require.NoError(t, model.CreateConversationExportJob(job))
+	shard := filepath.Join(job.OutputDirectory, "shard.gz")
+	require.NoError(t, os.WriteFile(shard, []byte("test data"), 0o600))
+
+	// Simulate a missing counter table, then retry after it becomes available.
+	for _, ready := range []bool{false, true} {
+		if ready {
+			require.NoError(t, db.AutoMigrate(&model.ConversationDailyVolume{}))
+		}
+		recorder := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(recorder)
+		ctx.Request = httptest.NewRequest(http.MethodDelete, "/api/conversation_logs/export_jobs/"+job.JobId, nil)
+		ctx.Params = gin.Params{{Key: "id", Value: job.JobId}}
+		DeleteExportJob(ctx)
+		var result struct {
+			Success bool `json:"success"`
+		}
+		require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &result))
+		require.Equal(t, ready, result.Success)
+		_, err := model.GetConversationExportJobByJobID(job.JobId)
+		if ready {
+			assert.ErrorIs(t, err, gorm.ErrRecordNotFound)
+			assert.NoFileExists(t, shard)
+		} else {
+			assert.NoError(t, err)
+			assert.FileExists(t, shard)
+		}
+	}
 }
 
 func TestLogExportDatabaseMatrix(t *testing.T) {

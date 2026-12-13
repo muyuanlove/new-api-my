@@ -1136,7 +1136,7 @@ func setupConversationExportJobTestDB(t *testing.T) {
 		t.Cleanup(func() { require.NoError(t, db.Exec("DROP SCHEMA "+schema+" CASCADE").Error) })
 		require.NoError(t, db.Exec("SET search_path TO "+schema).Error)
 	}
-	require.NoError(t, db.AutoMigrate(&model.ConversationLog{}, &model.ConversationExportJob{}, &model.ConversationS3UploadLog{}))
+	require.NoError(t, db.AutoMigrate(&model.ConversationLog{}, &model.ConversationExportJob{}, &model.ConversationS3UploadLog{}, &model.ConversationDailyVolume{}))
 	model.LOG_DB = db
 	common.SetDatabaseTypes(mainType, dialect)
 	model.InvalidateConversationLogStatsCache()

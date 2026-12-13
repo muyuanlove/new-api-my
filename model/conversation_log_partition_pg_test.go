@@ -122,13 +122,15 @@ func TestPartitionIntegration(t *testing.T) {
 	rows := []*ConversationLog{
 		{CreatedAt: now, RequestBody: "{}", ValidationStatus: "valid", ExportedAt: 0},
 		{CreatedAt: now, RequestBody: "{}", ValidationStatus: "valid", ExportedAt: now}, // exported
-		{CreatedAt: oldHour + 10, RequestBody: "{}", ValidationStatus: "valid", ExportedAt: now},
-		{CreatedAt: oldHour + 20, RequestBody: "{}", ValidationStatus: "invalid", ExportedAt: 0},
+		{CreatedAt: oldHour + 10, RequestBody: "{}", ValidationStatus: "valid", ExportedAt: now, StorageBytes: 100},
+		{CreatedAt: oldHour + 20, RequestBody: "{}", ValidationStatus: "invalid", ExportedAt: 0, StorageBytes: 32},
 	}
+	require.NoError(t, db.AutoMigrate(&ConversationExportJob{}, &ConversationS3UploadLog{}))
+	require.NoError(t, migrateConversationDailyVolumes(db, oldHour))
+	beforeStats, err := GetConversationDailyStats(t.Context(), oldHour+60, 1)
+	require.NoError(t, err)
+	require.NoError(t, CreateConversationLogs(rows, 2))
 	for _, r := range rows {
-		if err := db.Create(r).Error; err != nil {
-			t.Fatalf("GORM Create (composite PK): %v", err)
-		}
 		if r.Id == 0 {
 			t.Fatal("id was not auto-assigned under composite PK")
 		}
@@ -159,6 +161,10 @@ func TestPartitionIntegration(t *testing.T) {
 	assert.Positive(t, dropped)
 	require.NoError(t, db.Raw(`SELECT to_regclass(?) IS NOT NULL`, partitionNameForStart(oldHour)).Scan(&oldPresent).Error)
 	assert.False(t, oldPresent, "fully exported partitions remain reclaimable")
+	afterStats, err := GetConversationDailyStats(t.Context(), oldHour+60, 1)
+	require.NoError(t, err)
+	assert.EqualValues(t, 2, afterStats.Days[0].CapturedRecords-beforeStats.Days[0].CapturedRecords)
+	assert.EqualValues(t, 132, afterStats.Days[0].CapturedBytes-beforeStats.Days[0].CapturedBytes)
 
 	// 6) Negative gate: an old partition with a valid+unexported row must NOT drop.
 	old2 := partitionHourStart(now) - 200*3600

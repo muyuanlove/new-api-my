@@ -1,6 +1,7 @@
 package model
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"testing"
@@ -87,9 +88,11 @@ func TestConversationLogStoreMigrationPreservesData(t *testing.T) {
 					})
 
 					if existing {
-						// These model schemas are unchanged from the pre-merge fork. Seed
-						// representative content and export metadata before startup migrations.
+						// Reproduce the pre-daily-stats schema without finish-time indexes
+						// or the permanent capture counters.
 						require.NoError(t, logDB.AutoMigrate(&ConversationLog{}, &ConversationExportJob{}, &ConversationS3UploadLog{}))
+						require.NoError(t, logDB.Migrator().DropIndex(&ConversationExportJob{}, "idx_conversation_export_jobs_finished_at"))
+						require.NoError(t, logDB.Migrator().DropIndex(&ConversationS3UploadLog{}, "idx_conversation_s3_upload_logs_finished_at"))
 					} else {
 						require.False(t, logDB.Migrator().HasTable(&ConversationLog{}))
 						require.NoError(t, migrateLOGDB())
@@ -106,13 +109,13 @@ func TestConversationLogStoreMigrationPreservesData(t *testing.T) {
 					job := ConversationExportJob{
 						Id: 9, JobId: "job-preserved", CreatedAt: 1700000000, UpdatedAt: 1700000100,
 						Mode: "api_hijack_jsonl", FilterJSON: `{"provider":"openai"}`,
-						Status: ConversationExportJobStatusCompleted, ExportedRecords: 1,
+						Status: ConversationExportJobStatusCompleted, ExportedRecords: 1, FinishedAt: 1700000100, CompressedBytes: 256,
 						ShardCount: 1, S3Upload: true, LimitRecords: 10000,
 						ManifestPath: "exports/job-preserved/manifest.json", BatchId: "batch-preserved",
 					}
 					upload := ConversationS3UploadLog{
 						Id: 5, JobId: job.JobId, CreatedAt: 1700000000, UpdatedAt: 1700000100,
-						Status: ConversationS3UploadStatusSucceeded, Bucket: "test-bucket",
+						Status: ConversationS3UploadStatusSucceeded, Bucket: "test-bucket", FinishedAt: 1700000100,
 						ObjectKey: "archive/shard.jsonl.gz", FileSize: 256, ContentSHA256: "content-digest", ETag: "etag-preserved",
 					}
 					require.NoError(t, logDB.Create(&conversation).Error)
@@ -134,6 +137,15 @@ func TestConversationLogStoreMigrationPreservesData(t *testing.T) {
 						assert.Equal(t, upload, *uploads[0])
 						assert.True(t, logDB.Migrator().HasIndex(&ConversationLog{}, "idx_conversation_logs_session_created_id"))
 						assert.True(t, logDB.Migrator().HasIndex(&ConversationExportJob{}, "idx_conversation_export_jobs_job_id"))
+						assert.True(t, logDB.Migrator().HasIndex(&ConversationExportJob{}, "idx_conversation_export_jobs_finished_at"))
+						assert.True(t, logDB.Migrator().HasIndex(&ConversationS3UploadLog{}, "idx_conversation_s3_upload_logs_finished_at"))
+						assert.True(t, logDB.Migrator().HasTable(&ConversationDailyVolume{}))
+						stats, err := GetConversationDailyStats(t.Context(), 1700000200, 1)
+						require.NoError(t, err)
+						require.Len(t, stats.Days, 1)
+						assert.Equal(t, "unavailable", stats.Days[0].CaptureCoverage)
+						assert.EqualValues(t, 256, stats.Days[0].BackupBytes)
+						assert.EqualValues(t, 256, stats.Days[0].BucketBytes)
 						assert.True(t, logDB.Migrator().HasTable(&AuditLog{}), "upstream audit logs must still migrate")
 						assert.True(t, logDB.Migrator().HasTable(&Log{}), "upstream usage logs must still migrate")
 						assert.False(t, mainDB.Migrator().HasTable(&ConversationLog{}), "dedicated log migration must not write into the primary DB")
@@ -143,6 +155,110 @@ func TestConversationLogStoreMigrationPreservesData(t *testing.T) {
 					require.Error(t, CreateConversationExportJob(&duplicate), "export job IDs must remain unique after repeated migration")
 				})
 			}
+		})
+	}
+}
+
+func TestConversationDailyStats(t *testing.T) {
+	// Beijing midnight, independent of the database server or browser timezone.
+	today := time.Date(2026, 12, 12, 16, 0, 0, 0, time.UTC).Unix()
+	for _, dialect := range []common.DatabaseType{common.DatabaseTypeSQLite, common.DatabaseTypeMySQL, common.DatabaseTypePostgreSQL} {
+		t.Run(string(dialect), func(t *testing.T) {
+			db := conversationMigrationTestDB(t, dialect)
+			previousDB, previousType := LOG_DB, common.LogDatabaseType()
+			LOG_DB = db
+			common.SetLogDatabaseType(dialect)
+			t.Cleanup(func() {
+				LOG_DB = previousDB
+				common.SetLogDatabaseType(previousType)
+				InvalidateConversationLogStatsCache()
+			})
+			require.NoError(t, db.AutoMigrate(&ConversationLog{}, &ConversationExportJob{}, &ConversationS3UploadLog{}))
+			require.NoError(t, migrateConversationDailyVolumes(db, today-3600))
+			require.NoError(t, CreateConversationLogs([]*ConversationLog{
+				{CreatedAt: today, StorageBytes: 2048, ValidationStatus: "valid"},
+				{CreatedAt: today - 1, StorageBytes: 111},
+				{CreatedAt: today + 1, StorageBytes: 400, ValidationStatus: "invalid"},
+			}, 2))
+			require.NoError(t, CreateConversationLog(&ConversationLog{CreatedAt: today + 2, StorageBytes: 52}))
+			// A later batch insert fails: neither its earlier rows nor counters survive.
+			require.Error(t, CreateConversationLogs([]*ConversationLog{
+				{Id: 99, CreatedAt: today, StorageBytes: 99},
+				{Id: 99, CreatedAt: today, StorageBytes: 99},
+			}, 1))
+			var count int64
+			require.NoError(t, db.Model(&ConversationLog{}).Count(&count).Error)
+			require.EqualValues(t, 4, count)
+			require.NoError(t, db.Where("id > 0").Delete(&ConversationLog{}).Error)
+			require.NoError(t, migrateConversationDailyVolumes(db, today+123))
+			for _, job := range []ConversationExportJob{
+				{JobId: "fanout", CreatedAt: today - 10, FinishedAt: today, S3Upload: true, Status: "completed", CompressedBytes: 800, ExportedRecords: 5},
+				{JobId: "second", FinishedAt: today + 1, S3Upload: true, Status: "completed", CompressedBytes: 100, ExportedRecords: 1},
+				{JobId: "local", FinishedAt: today, Status: "completed", CompressedBytes: 1000, ExportedRecords: 99},
+				{JobId: "partial", FinishedAt: today + 10, S3Upload: true, Status: "failed", CompressedBytes: 300, ExportedRecords: 2},
+				{JobId: "running", S3Upload: true, Status: "running", CompressedBytes: 100, ExportedRecords: 1},
+			} {
+				require.NoError(t, CreateConversationExportJob(&job))
+			}
+			for _, log := range []ConversationS3UploadLog{
+				{JobId: "fanout", Bucket: "a", FileSize: 800, Status: "succeeded", FinishedAt: today - 1},
+				{JobId: "fanout", Bucket: "b", FileSize: 800, Status: "succeeded", FinishedAt: today},
+				{JobId: "second", Bucket: "b", FileSize: 100, Status: "succeeded", FinishedAt: today + 1},
+				{JobId: "partial", Bucket: "b", FileSize: 300, Status: "failed", FinishedAt: today + 7},
+				{JobId: "partial", Bucket: "a", FileSize: 300, Status: "succeeded", FinishedAt: today + 6},
+				{JobId: "running", Bucket: "a", FileSize: 100, Status: "uploading"},
+			} {
+				require.NoError(t, CreateConversationS3UploadLog(&log))
+			}
+			stats, err := GetConversationDailyStats(t.Context(), today+20, 3)
+			require.NoError(t, err)
+			require.Equal(t, "2026-12-12 23:00:00", stats.CaptureSince)
+			require.Len(t, stats.Days, 3)
+			assert.Equal(t, ConversationVolumeDay{
+				Date: "2026-12-13", CaptureCoverage: "tracked", CapturedRecords: 3, CapturedBytes: 2500,
+				BackupRecords: 6, BackupBytes: 900, BucketObjects: 3, BucketBytes: 1200,
+				Buckets: []ConversationBucketVolume{{Bucket: "a", Bytes: 300, Objects: 1}, {Bucket: "b", Bytes: 900, Objects: 2}},
+			}, stats.Days[0])
+			assert.Equal(t, ConversationVolumeDay{
+				Date: "2026-12-12", CaptureCoverage: "partial", CapturedRecords: 1, CapturedBytes: 111,
+				BucketObjects: 1, BucketBytes: 800, Buckets: []ConversationBucketVolume{{Bucket: "a", Bytes: 800, Objects: 1}},
+			}, stats.Days[1])
+			assert.Equal(t, ConversationVolumeDay{Date: "2026-12-11", CaptureCoverage: "unavailable", Buckets: []ConversationBucketVolume{}}, stats.Days[2])
+			require.Error(t, DeleteConversationExportJob("running"))
+			running, err := GetConversationExportJobByJobID("running")
+			require.NoError(t, err)
+			assert.Equal(t, ConversationExportJobStatusRunning, running.Status)
+			for _, id := range []string{"fanout", "fanout", "partial", "local", "second"} {
+				require.NoError(t, DeleteConversationExportJob(id))
+				after, err := GetConversationDailyStats(t.Context(), today+20, 3)
+				require.NoError(t, err)
+				assert.Equal(t, stats, after)
+			}
+			empty, err := GetConversationDailyStats(t.Context(), today+86400, 0)
+			require.NoError(t, err)
+			require.Len(t, empty.Days, 7)
+			assert.Equal(t, ConversationVolumeDay{Date: "2026-12-14", CaptureCoverage: "tracked", Buckets: []ConversationBucketVolume{}}, empty.Days[0])
+			bounded, err := GetConversationDailyStats(t.Context(), today+86400, 9999)
+			require.NoError(t, err)
+			assert.Len(t, bounded.Days, 30)
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			_, err = GetConversationDailyStats(ctx, today+20, 7)
+			require.ErrorIs(t, err, context.Canceled)
+
+			// Counter failures must roll back both job deletion and new
+			// source inserts so a writer retry cannot duplicate records.
+			require.NoError(t, db.Migrator().DropTable(&ConversationDailyVolume{}))
+			require.NoError(t, CreateConversationExportJob(&ConversationExportJob{
+				JobId: "keep-on-error", FinishedAt: today, S3Upload: true, Status: ConversationExportJobStatusCompleted, CompressedBytes: 120,
+			}))
+			require.Error(t, DeleteConversationExportJob("keep-on-error"))
+			kept, err := GetConversationExportJobByJobID("keep-on-error")
+			require.NoError(t, err)
+			assert.EqualValues(t, 120, kept.CompressedBytes)
+			require.Error(t, CreateConversationLog(&ConversationLog{CreatedAt: today, StorageBytes: 42}))
+			require.NoError(t, db.Model(&ConversationLog{}).Count(&count).Error)
+			assert.Zero(t, count)
 		})
 	}
 }

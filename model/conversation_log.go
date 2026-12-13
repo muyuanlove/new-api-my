@@ -466,11 +466,7 @@ func conversationLogDBWithContext(ctx context.Context) *gorm.DB {
 }
 
 func CreateConversationLog(log *ConversationLog) error {
-	err := LOG_DB.Create(log).Error
-	if err == nil {
-		invalidateConversationLogStatsCacheThrottled(conversationLogCreateInvalidationInterval)
-	}
-	return err
+	return CreateConversationLogs([]*ConversationLog{log}, 1)
 }
 
 func CreateConversationLogs(logs []*ConversationLog, batchSize int) error {
@@ -481,7 +477,10 @@ func CreateConversationLogs(logs []*ConversationLog, batchSize int) error {
 		batchSize = len(logs)
 	}
 	err := LOG_DB.Transaction(func(tx *gorm.DB) error {
-		return tx.CreateInBatches(logs, batchSize).Error
+		if err := tx.CreateInBatches(logs, batchSize).Error; err != nil {
+			return err
+		}
+		return recordConversationCapture(tx, logs)
 	})
 	if err == nil {
 		invalidateConversationLogStatsCacheThrottled(conversationLogCreateInvalidationInterval)

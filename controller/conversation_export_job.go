@@ -148,16 +148,13 @@ func DeleteExportJob(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	if job.Status == model.ConversationExportJobStatusRunning {
-		common.ApiErrorMsg(c, "job is running; cancel first")
-		return
-	}
-	if err := service.DeleteExportJobArtifacts(job); err != nil {
-		common.SysError("delete export job artifacts: " + err.Error())
-	}
 	if err := model.DeleteConversationExportJob(jobID); err != nil {
 		common.ApiError(c, err)
 		return
+	}
+	// A failed archive transaction must leave the local files available.
+	if err := service.DeleteExportJobArtifacts(job); err != nil {
+		common.SysError("delete export job artifacts: " + err.Error())
 	}
 	common.ApiSuccess(c, gin.H{"deleted": true})
 }

@@ -2,6 +2,7 @@ package model
 
 import (
 	"context"
+	"errors"
 
 	"gorm.io/gorm"
 )
@@ -19,7 +20,7 @@ type ConversationExportJob struct {
 	CreatedAt  int64 `json:"created_at" gorm:"bigint;index"`
 	UpdatedAt  int64 `json:"updated_at" gorm:"bigint"`
 	StartedAt  int64 `json:"started_at" gorm:"bigint;default:0"`
-	FinishedAt int64 `json:"finished_at" gorm:"bigint;default:0"`
+	FinishedAt int64 `json:"finished_at" gorm:"bigint;index;default:0"`
 
 	JobId           string `json:"job_id" gorm:"type:varchar(64);uniqueIndex"`
 	CreatedByUserId int    `json:"created_by_user_id" gorm:"index"`
@@ -128,7 +129,36 @@ func MarkConversationExportJobCancelled(jobID string) error {
 }
 
 func DeleteConversationExportJob(jobID string) error {
-	return LOG_DB.Where("job_id = ?", jobID).Delete(&ConversationExportJob{}).Error
+	// Keep completed backups in the daily totals even after the operator removes
+	// the job. A reader sees either the job or its archived totals, never both.
+	return LOG_DB.Transaction(func(tx *gorm.DB) error {
+		var job ConversationExportJob
+		if err := tx.Select("id", "status", "finished_at", "s3_upload", "compressed_bytes", "exported_records").
+			Where("job_id = ?", jobID).Limit(1).Find(&job).Error; err != nil || job.Id == 0 {
+			return err
+		}
+		if job.Status == ConversationExportJobStatusRunning {
+			return errors.New("job is running; cancel first")
+		}
+		// Match the observed status as well as the primary key. A pending
+		// job may have been claimed since the read, and only the transaction
+		// that actually deletes the row may archive its counters.
+		result := tx.Where("status = ?", job.Status).Delete(&job)
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected == 0 {
+			return gorm.ErrRecordNotFound
+		}
+		if job.S3Upload && job.Status == ConversationExportJobStatusCompleted && job.FinishedAt > 0 {
+			return addConversationDailyVolume(tx, ConversationDailyVolume{
+				DayStart:              conversationVolumeDay(job.FinishedAt),
+				ArchivedBackupBytes:   job.CompressedBytes,
+				ArchivedBackupRecords: job.ExportedRecords,
+			})
+		}
+		return nil
+	})
 }
 
 func ForEachConversationExportJob(ctx context.Context, batchSize int, fn func([]*ConversationExportJob) error) error {
@@ -211,5 +241,3 @@ func ListFailedExportJobsWithArtifacts(ctx context.Context) ([]ConversationExpor
 		Find(&jobs).Error
 	return jobs, err
 }
-
-var _ = gorm.ErrRecordNotFound // suppress unused import in environments without callers

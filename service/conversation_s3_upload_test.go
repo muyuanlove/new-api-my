@@ -298,8 +298,10 @@ func TestConversationS3MultiTargetExportCommit(t *testing.T) {
 				assert.NoDirExists(t, job.OutputDirectory)
 				require.Len(t, bodies["primary"], 3)
 				assert.Equal(t, bodies["primary"], bodies["secondary"])
+				var compressed int64
 				foundGemini := false
 				for key, body := range bodies["primary"] {
+					compressed += int64(len(body))
 
 					zr, err := gzip.NewReader(bytes.NewReader(body))
 					require.NoError(t, err)
@@ -315,6 +317,18 @@ func TestConversationS3MultiTargetExportCommit(t *testing.T) {
 					assert.Regexp(t, `^exports/[0-9]{8}/export/[^/]+$`, key)
 				}
 				require.True(t, foundGemini)
+				// Compare actual gzip bodies with the dashboard, including the
+				// midnight case where object and job finish days differ.
+				finishJob(job.JobId, model.ConversationExportJobStatusCompleted, "")
+				require.NoError(t, model.LOG_DB.Create(&model.ConversationDailyVolume{CaptureSince: job.CreatedAt}).Error)
+				stats, err := model.GetConversationDailyStats(t.Context(), common.GetTimestamp(), 2)
+				require.NoError(t, err)
+				require.Len(t, stats.Days, 2)
+				today, yesterday := stats.Days[0], stats.Days[1]
+				assert.EqualValues(t, 3, today.BackupRecords+yesterday.BackupRecords)
+				assert.Equal(t, compressed, today.BackupBytes+yesterday.BackupBytes)
+				assert.Equal(t, 2*compressed, today.BucketBytes+yesterday.BucketBytes)
+				assert.EqualValues(t, 6, today.BucketObjects+yesterday.BucketObjects)
 				require.Len(t, logs, 6)
 				for _, log := range logs {
 					assert.Equal(t, model.ConversationS3UploadStatusSucceeded, log.Status)

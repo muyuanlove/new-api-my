@@ -98,19 +98,11 @@ func newAccessTokenScopeTestEngine(t *testing.T) *gin.Engine {
 	return engine
 }
 
-func TestS3SpeedTestOnlyAllowsDashboardSessions(t *testing.T) {
-	rule, ok := middleware.AccessTokenRouteRule("POST /api/conversation_logs/s3/speed_test")
-	require.True(t, ok)
-	assert.Equal(t, "session", rule.Kind())
-
+func TestConversationManagementOnlyAllowsDashboardSessions(t *testing.T) {
 	setupRelayRouterTestDB(t)
 	require.NoError(t, model.DB.AutoMigrate(&model.UserAccessToken{}, &model.AuditLog{}))
 	engine := gin.New()
 	SetApiRouter(engine)
-	const path = "/api/conversation_logs/s3/speed_test"
-	guest := httptest.NewRecorder()
-	engine.ServeHTTP(guest, httptest.NewRequest(http.MethodPost, path, nil))
-	require.Equal(t, http.StatusUnauthorized, guest.Code)
 
 	// A root personal access token is still not an interactive root session.
 	user := model.User{Username: "proxy-test", AffCode: "prxtst", Role: common.RoleRootUser, Group: "default", Status: common.UserStatusEnabled}
@@ -121,12 +113,81 @@ func TestS3SpeedTestOnlyAllowsDashboardSessions(t *testing.T) {
 	token := model.UserAccessToken{Name: "s3-test", TokenHash: model.AccessTokenFingerprint(raw), TokenHint: model.AccessTokenHint(raw)}
 	require.NoError(t, token.SetScopes([]string{"log:read"}))
 	require.NoError(t, model.CreateUserAccessToken(user.Id, &token, service.AccessTokenMaxPerUser))
-	req := httptest.NewRequest(http.MethodPost, path, nil)
-	req.Header.Set("Authorization", "Bearer "+raw)
-	denied := httptest.NewRecorder()
-	engine.ServeHTTP(denied, req)
-	assert.Equal(t, http.StatusForbidden, denied.Code)
-	assert.Contains(t, denied.Body.String(), "AUTH_SESSION_REQUIRED")
+	for _, route := range []struct{ method, path string }{
+		{http.MethodPost, "/api/conversation_logs/s3/speed_test"},
+		{http.MethodGet, "/api/conversation_logs/daily_stats"},
+	} {
+		t.Run(route.path, func(t *testing.T) {
+			rule, ok := middleware.AccessTokenRouteRule(route.method + " " + route.path)
+			require.True(t, ok)
+			assert.Equal(t, "session", rule.Kind())
+			guest := httptest.NewRecorder()
+			engine.ServeHTTP(guest, httptest.NewRequest(route.method, route.path, nil))
+			require.Equal(t, http.StatusUnauthorized, guest.Code)
+			req := httptest.NewRequest(route.method, route.path, nil)
+			req.Header.Set("Authorization", "Bearer "+raw)
+			denied := httptest.NewRecorder()
+			engine.ServeHTTP(denied, req)
+			assert.Equal(t, http.StatusForbidden, denied.Code)
+			assert.Contains(t, denied.Body.String(), "AUTH_SESSION_REQUIRED")
+		})
+	}
+}
+
+func TestConversationDailyStatsDashboardAccess(t *testing.T) {
+	setupRelayRouterTestDB(t)
+	configured, secret := common.ConversationLogStoreConfigured, common.SessionSecret
+	t.Cleanup(func() {
+		common.ConversationLogStoreConfigured, common.SessionSecret = configured, secret
+	})
+	common.SessionSecret = "daily-stats-test-only"
+	require.NoError(t, model.DB.AutoMigrate(&model.UserSession{}, &model.AuditLog{}, &model.ConversationDailyVolume{}, &model.ConversationLog{}, &model.ConversationExportJob{}, &model.ConversationS3UploadLog{}))
+	now := common.GetTimestamp()
+	require.NoError(t, model.DB.Create(&model.ConversationDailyVolume{CaptureSince: now - 60}).Error)
+	require.NoError(t, model.CreateConversationLog(&model.ConversationLog{CreatedAt: now, StorageBytes: 123, RequestBody: "private-message"}))
+	require.NoError(t, model.CreateConversationS3UploadLog(&model.ConversationS3UploadLog{
+		JobId: "private-job", Bucket: "sample-bucket", Endpoint: "private-endpoint", ObjectKey: "private-path", FileSize: 64,
+		FinishedAt: now, Status: model.ConversationS3UploadStatusSucceeded,
+	}))
+	engine := gin.New()
+	SetApiRouter(engine)
+	for _, tc := range []struct {
+		name    string
+		role    int
+		enabled bool
+		want    int
+	}{
+		{"admin", common.RoleAdminUser, true, http.StatusForbidden},
+		{"nodb", common.RoleRootUser, false, http.StatusServiceUnavailable},
+		{"root", common.RoleRootUser, true, http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			common.ConversationLogStoreConfigured = tc.enabled
+			user := model.User{Username: tc.name, AffCode: tc.name, Role: tc.role, Group: "default", Status: common.UserStatusEnabled}
+			require.NoError(t, model.DB.Create(&user).Error)
+			bundle, err := service.CreateLoginSession(user.Id, "password", "127.0.0.1", "daily-stats-test")
+			require.NoError(t, err)
+			req := httptest.NewRequest(http.MethodGet, "/api/conversation_logs/daily_stats?days=2", nil)
+			req.Header.Set("Authorization", "Bearer "+bundle.AccessToken)
+			resp := httptest.NewRecorder()
+			engine.ServeHTTP(resp, req)
+			require.Equal(t, tc.want, resp.Code)
+			assert.NotContains(t, resp.Body.String(), "private-")
+			if tc.want == http.StatusOK {
+				assert.Equal(t, "no-store", resp.Header().Get("Cache-Control"))
+				var result struct {
+					Success bool                         `json:"success"`
+					Data    model.ConversationDailyStats `json:"data"`
+				}
+				require.NoError(t, common.Unmarshal(resp.Body.Bytes(), &result))
+				require.True(t, result.Success)
+				require.Len(t, result.Data.Days, 2)
+				assert.EqualValues(t, 123, result.Data.Days[0].CapturedBytes+result.Data.Days[1].CapturedBytes)
+				assert.EqualValues(t, 64, result.Data.Days[0].BucketBytes+result.Data.Days[1].BucketBytes)
+				assert.Contains(t, resp.Body.String(), "sample-bucket")
+			}
+		})
+	}
 }
 
 func TestAccessTokenRouteRulesCoverEveryDashboardRoute(t *testing.T) {
