@@ -98,6 +98,37 @@ func newAccessTokenScopeTestEngine(t *testing.T) *gin.Engine {
 	return engine
 }
 
+func TestS3SpeedTestOnlyAllowsDashboardSessions(t *testing.T) {
+	rule, ok := middleware.AccessTokenRouteRule("POST /api/conversation_logs/s3/speed_test")
+	require.True(t, ok)
+	assert.Equal(t, "session", rule.Kind())
+
+	setupRelayRouterTestDB(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.UserAccessToken{}, &model.AuditLog{}))
+	engine := gin.New()
+	SetApiRouter(engine)
+	const path = "/api/conversation_logs/s3/speed_test"
+	guest := httptest.NewRecorder()
+	engine.ServeHTTP(guest, httptest.NewRequest(http.MethodPost, path, nil))
+	require.Equal(t, http.StatusUnauthorized, guest.Code)
+
+	// A root personal access token is still not an interactive root session.
+	user := model.User{Username: "proxy-test", AffCode: "prxtst", Role: common.RoleRootUser, Group: "default", Status: common.UserStatusEnabled}
+	require.NoError(t, model.DB.Create(&user).Error)
+	suffix, err := common.GenerateRandomCharsKey(43)
+	require.NoError(t, err)
+	raw := model.AccessTokenPrefix + suffix
+	token := model.UserAccessToken{Name: "s3-test", TokenHash: model.AccessTokenFingerprint(raw), TokenHint: model.AccessTokenHint(raw)}
+	require.NoError(t, token.SetScopes([]string{"log:read"}))
+	require.NoError(t, model.CreateUserAccessToken(user.Id, &token, service.AccessTokenMaxPerUser))
+	req := httptest.NewRequest(http.MethodPost, path, nil)
+	req.Header.Set("Authorization", "Bearer "+raw)
+	denied := httptest.NewRecorder()
+	engine.ServeHTTP(denied, req)
+	assert.Equal(t, http.StatusForbidden, denied.Code)
+	assert.Contains(t, denied.Body.String(), "AUTH_SESSION_REQUIRED")
+}
+
 func TestAccessTokenRouteRulesCoverEveryDashboardRoute(t *testing.T) {
 	engine := newAccessTokenScopeTestEngine(t)
 	exempt := map[string]bool{}

@@ -48,6 +48,16 @@ func TestConversationS3OptionValidationBeforeSave(t *testing.T) {
 	multi.AdditionalTargets = []conversation_log_setting.S3TargetSetting{target}
 	multiJSON, err := common.Marshal(multi)
 	require.NoError(t, err)
+	t.Setenv("CRYPTO_SECRET", "temporary-options-test-fixture")
+	proxied := baseline
+	proxied.AdditionalTargets = []conversation_log_setting.S3TargetSetting{target}
+	proxied.AdditionalTargets[0].Proxy = conversation_log_setting.S3ProxySetting{URL: "socks5://proxy.invalid:1080", Username: "test", Password: "temporary-options-credential"}
+	plaintext, err := common.Marshal(proxied)
+	require.NoError(t, err)
+	require.NoError(t, proxied.ResolveProxyPasswords(conversation_log_setting.S3Setting{}, true))
+	sealed, err := common.Marshal(proxied)
+	require.NoError(t, err)
+	require.NotContains(t, string(sealed), "temporary-options-credential")
 	duplicate := target
 	duplicate.Bucket = baseline.Bucket
 	duplicateJSON, err := common.Marshal([]conversation_log_setting.S3TargetSetting{duplicate})
@@ -104,6 +114,8 @@ func TestConversationS3OptionValidationBeforeSave(t *testing.T) {
 						// Legacy partial updates must inherit the existing primary fields.
 						{name: "legacy", value: `{"enabled":true}`, want: baseline},
 						{name: "multi", value: string(multiJSON), want: multi},
+						{name: "protected proxy", value: string(sealed), want: proxied},
+						{name: "plaintext proxy rejected", value: string(plaintext), invalid: true},
 					} {
 						t.Run(tc.name, func(t *testing.T) {
 							cfg.S3 = baseline

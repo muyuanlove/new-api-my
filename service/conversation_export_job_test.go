@@ -511,7 +511,7 @@ func TestShardWriterStateUploadsShardAsCompressionCompletes(t *testing.T) {
 		SecretKey:         "sk",
 		Prefix:            "exports/conversation",
 		UploadConcurrency: 1,
-	}, time.Now())
+	}, time.Now(), nil)
 	require.NoError(t, err)
 
 	state := &shardWriterState{

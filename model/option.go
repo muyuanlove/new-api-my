@@ -288,7 +288,10 @@ func validateOptionValue(key string, value string) error {
 	}
 	if key == "conversation_log_setting.s3" {
 		candidate := conversation_log_setting.GetSetting().S3
-		return common.Unmarshal([]byte(value), &candidate)
+		if err := common.Unmarshal([]byte(value), &candidate); err != nil {
+			return err
+		}
+		return candidate.ValidateStoredProxies()
 	}
 	return nil
 }

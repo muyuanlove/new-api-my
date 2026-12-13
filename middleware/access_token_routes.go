@@ -72,6 +72,7 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"POST /api/conversation_logs/backfill_non_compliant":   accessTokenSessionRule,
 	"PUT /api/conversation_logs/settings":                  accessTokenSessionRule,
 	"POST /api/conversation_logs/s3/test":                  accessTokenSessionRule,
+	"POST /api/conversation_logs/s3/speed_test":            accessTokenSessionRule,
 	"POST /api/conversation_logs/s3/rotation_status":       accessTokenSessionRule,
 	"GET /api/conversation_logs/export_jobs/bounds":        accessTokenSessionRule,
 	"GET /api/conversation_logs/export_jobs/runtime":       accessTokenSessionRule,

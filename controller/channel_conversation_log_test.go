@@ -158,3 +158,65 @@ func TestPartitionDiscardRequiresSuccessfulSettingsSave(t *testing.T) {
 	require.Equal(t, "true", option.Value)
 	save(`{"partition_discard_rejected":false}`, true, false)
 }
+
+func TestConversationS3ProxySettingsKeepSecretsServerSide(t *testing.T) {
+	setupTaskPluginBindChannelTest(t)
+	t.Setenv("CRYPTO_SECRET", "fixture-controller-key")
+	require.NoError(t, model.DB.AutoMigrate(&model.Option{}, &model.SystemTask{}))
+	cfg := config.GlobalConfig.Get("conversation_log_setting").(*conversation_log_setting.ConversationLogSetting)
+	oldS3, oldOptions := cfg.S3, common.OptionMap
+	common.OptionMap = map[string]string{}
+	t.Cleanup(func() { cfg.S3 = oldS3; common.OptionMap = oldOptions })
+	save := func(body string, want bool) string {
+		t.Helper()
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodPut, "/api/conversation_logs/settings", strings.NewReader(body))
+		UpdateConversationLogSettings(c)
+		var reply struct {
+			Success bool `json:"success"`
+		}
+		require.NoError(t, common.Unmarshal(w.Body.Bytes(), &reply))
+		require.Equal(t, want, reply.Success)
+		require.NotContains(t, w.Body.String(), "probe-fixture-password")
+		require.NotContains(t, w.Body.String(), "sealed_password")
+		return w.Body.String()
+	}
+	payload := `{"s3":{"enabled":false,"proxy":{"url":"http://one.invalid:8080","username":"user","password":"probe-fixture-password"},"additional_targets":[{"bucket":"copy","proxy":{"url":"socks5://two.invalid:1080","username":"user","password":"probe-fixture-password-2"}}]}}`
+	result := save(payload, true)
+	require.Contains(t, result, "password_ref")
+	var row model.Option
+	require.NoError(t, model.DB.Where(&model.Option{Key: "conversation_log_setting.s3"}).First(&row).Error)
+	require.NotContains(t, row.Value, "probe-fixture-password")
+	require.Contains(t, row.Value, "sealed_password")
+	s := conversationLogSettingsResponse().S3
+	require.Empty(t, s.Proxy.Password)
+	require.NotEmpty(t, s.AdditionalTargets[0].Proxy.PasswordRef)
+	for _, p := range []conversation_log_setting.S3ProxySetting{s.Proxy, s.AdditionalTargets[0].Proxy} {
+		blob, err := common.Marshal(conversation_log_setting.S3Setting{Proxy: p})
+		require.NoError(t, err)
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/api/conversation_logs/s3/speed_test", strings.NewReader(string(blob)))
+		target, ok := readConversationS3Target(c)
+		require.True(t, ok)
+		u, err := target.Proxy.TransportURL("https://test.invalid")
+		require.NoError(t, err)
+		require.NotNil(t, u.User)
+		require.NotEmpty(t, target.Proxy.SealedPassword)
+	}
+	// Loading a generic admin settings page must never include an S3 credential blob.
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	GetOptions(c)
+	require.NotContains(t, w.Body.String(), "conversation_log_setting.s3")
+	require.NotContains(t, w.Body.String(), "sealed_password")
+	blob, err := common.Marshal(map[string]any{"s3": s})
+	require.NoError(t, err)
+	save(string(blob), true)
+	require.Equal(t, s, conversationLogSettingsResponse().S3)
+	save(strings.Replace(string(blob), "one.invalid", "other.invalid", 1), false)
+	require.Equal(t, s, conversationLogSettingsResponse().S3)
+	save(`{"s3":{"proxy":{},"additional_targets":[]}}`, true)
+	require.Empty(t, conversation_log_setting.GetSetting().S3.Proxy)
+	require.Empty(t, conversation_log_setting.GetSetting().S3.AdditionalTargets)
+}

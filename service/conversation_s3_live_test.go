@@ -68,9 +68,15 @@ func TestS3LiveUploadViewBeforeAndAfterServerAcknowledgement(t *testing.T) {
 	defer release()
 	done := make(chan error, 1)
 	go func() {
-		done <- uploadConversationExportArtifactToS3(context.Background(), srv.Client(), job, conversation_log_setting.S3Setting{
+		queue := newConversationS3UploadTaskQueue(context.Background(), job, conversation_log_setting.S3Setting{
 			Enabled: true, Endpoint: srv.URL, Region: "test", Bucket: "test", AccessKey: "ak", SecretKey: "sk",
-		}, target)
+		}, srv.Client(), nil)
+		defer queue.CancelAndWait()
+		if err := queue.Submit(queue.ctx, conversationS3UploadTask{Target: target, Progress: "uploading test"}); err != nil {
+			done <- err
+			return
+		}
+		done <- queue.Wait()
 	}()
 	select {
 	case <-received:

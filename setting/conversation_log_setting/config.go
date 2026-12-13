@@ -180,21 +180,23 @@ const (
 // S3TargetSetting describes an additional destination; concurrency and local
 // cleanup are global and deliberately cannot be overridden per destination.
 type S3TargetSetting struct {
-	Name               string `json:"name"`
-	Enabled            bool   `json:"enabled"`
-	Endpoint           string `json:"endpoint"`
-	Region             string `json:"region"`
-	Bucket             string `json:"bucket"`
-	AccessKey          string `json:"access_key"`
-	SecretKey          string `json:"secret_key"`
-	Prefix             string `json:"prefix"`
-	RotationEnabled    bool   `json:"rotation_enabled"`
-	RotationMaxObjects int    `json:"rotation_max_objects"`
+	Proxy              S3ProxySetting `json:"proxy"`
+	Name               string         `json:"name"`
+	Enabled            bool           `json:"enabled"`
+	Endpoint           string         `json:"endpoint"`
+	Region             string         `json:"region"`
+	Bucket             string         `json:"bucket"`
+	AccessKey          string         `json:"access_key"`
+	SecretKey          string         `json:"secret_key"`
+	Prefix             string         `json:"prefix"`
+	RotationEnabled    bool           `json:"rotation_enabled"`
+	RotationMaxObjects int            `json:"rotation_max_objects"`
 }
 
 const MaxAdditionalS3Targets = 7
 
 type S3Setting struct {
+	Proxy             S3ProxySetting    `json:"proxy"`
 	AdditionalTargets []S3TargetSetting `json:"additional_targets"`
 
 	Enabled   bool   `json:"enabled"`
@@ -215,7 +217,7 @@ type S3Setting struct {
 	// RotationMaxObjects is the max number of compressed shard objects a single rotation
 	// directory holds before rolling over to the next one.
 	RotationMaxObjects int `json:"rotation_max_objects"`
-	// UploadConcurrency is the max number of shard objects uploaded to S3 at once.
+	// UploadConcurrency limits concurrent files per target, subject to the job-wide safety cap.
 	UploadConcurrency int `json:"upload_concurrency"`
 	// DeleteLocalAfterUpload removes local shard artifacts after all selected
 	// shards have been uploaded successfully. Keep this enabled on small disks.
@@ -787,6 +789,14 @@ func clampS3UploadConcurrency(value int) int {
 	return value
 }
 
+// CurrentS3UploadConcurrency reads only the hot-reloadable field under the
+// same lock as model.updateOptionMap, not credentials or target slices.
+func CurrentS3UploadConcurrency() int {
+	common.OptionMapRWMutex.RLock()
+	defer common.OptionMapRWMutex.RUnlock()
+	return clampS3UploadConcurrency(conversationLogSetting.S3.UploadConcurrency)
+}
+
 // S3UploadConcurrencyBounds exposes the valid [min, max] range so the
 // controller can validate operator input before persisting the setting.
 func S3UploadConcurrencyBounds() (min, max int) {
@@ -807,7 +817,7 @@ func (s S3Setting) Destinations() []S3Setting {
 			continue
 		}
 		result = append(result, S3Setting{
-			Enabled: true, Endpoint: target.Endpoint, Region: target.Region,
+			Enabled: true, Endpoint: target.Endpoint, Region: target.Region, Proxy: target.Proxy,
 			Bucket: target.Bucket, AccessKey: target.AccessKey, SecretKey: target.SecretKey,
 			Prefix: target.Prefix, RotationEnabled: target.RotationEnabled,
 			RotationMaxObjects: target.RotationMaxObjects,
@@ -825,6 +835,16 @@ func ValidateS3Setting(s S3Setting) error {
 	}
 	if s.UploadConcurrency != 0 && (s.UploadConcurrency < minS3UploadConcurrency || s.UploadConcurrency > maxS3UploadConcurrency) {
 		return fmt.Errorf("s3.upload_concurrency must be in [%d, %d]", minS3UploadConcurrency, maxS3UploadConcurrency)
+	}
+	// A disabled draft can be incomplete, but must never persist an inline
+	// password in the URL or carry a secret for a different proxy.
+	if err := s.Proxy.Validate(s.Endpoint); err != nil {
+		return err
+	}
+	for i, target := range s.AdditionalTargets {
+		if err := target.Proxy.Validate(target.Endpoint); err != nil {
+			return fmt.Errorf("s3 additional target %d: %w", i+1, err)
+		}
 	}
 	// Validate enabled additions even while the master switch is off, without
 	// requiring an incomplete disabled primary draft.
@@ -896,7 +916,20 @@ func ValidateS3Setting(s S3Setting) error {
 func (s *S3Setting) UnmarshalJSON(data []byte) error {
 	type plain S3Setting
 	next := plain(*s)
-	next.AdditionalTargets = slices.Clone(s.AdditionalTargets)
+	// JSON arrays replace targets. Reusing the backing elements would let
+	// omitted fields (including an old proxy) survive a removal/reorder.
+	var fields map[string]any
+	if err := common.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	for k := range fields {
+		switch {
+		case strings.EqualFold(k, "additional_targets"):
+			next.AdditionalTargets = nil
+		case strings.EqualFold(k, "proxy"):
+			next.Proxy = S3ProxySetting{}
+		}
+	}
 	if err := common.Unmarshal(data, &next); err != nil {
 		return err
 	}

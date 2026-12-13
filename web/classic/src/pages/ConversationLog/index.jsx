@@ -69,7 +69,8 @@ import S3UploadLogs from './S3UploadLogs';
 import MonitorPanel from './MonitorPanel';
 import PartitionPanel from './PartitionPanel';
 import S3AdditionalTargets from './S3AdditionalTargets';
-import { mergeS3FormValues, singleS3Target } from './s3Settings';
+import { mergeS3FormValues, proxyIssue, singleS3Target } from './s3Settings';
+import S3ProxyFields from './S3ProxyFields';
 
 const { Text, Title } = Typography;
 
@@ -549,7 +550,7 @@ const ConversationLog = () => {
       ...mergeS3FormValues(settings.s3, formValues.s3),
       ...(s3Override || {}),
     });
-    if (!s3.enabled || !s3.rotation_enabled) {
+    if (!s3.enabled || !s3.rotation_enabled || proxyIssue(s3)) {
       setS3RotationStatus(null);
       setS3RotationStatusLoading(false);
       return;
@@ -756,10 +757,15 @@ const ConversationLog = () => {
       delete payload.auto_export_threshold_mb;
       delete payload.auto_export_shard_max_mb;
 
+      const targets = [payload.s3, ...(payload.s3.additional_targets || [])];
+      if (targets.some(proxyIssue)) {
+        showError(t('Check the S3 proxy settings for each target'));
+        return;
+      }
       const res = await API.put('/api/conversation_logs/settings', payload);
       const { success, message, data } = res.data;
       if (!success) {
-        showError(message);
+        showError(message ? t(message) : t('保存失败，请重试'));
         return;
       }
       const nextSettings = {
@@ -2849,7 +2855,10 @@ const ConversationLog = () => {
                         size='small'
                         icon={<IconLink />}
                         loading={s3Testing}
-                        disabled={!settings.s3?.enabled}
+                        disabled={
+                          !settings.s3?.enabled ||
+                          Boolean(proxyIssue(settings.s3))
+                        }
                         onClick={testS3Connection}
                       >
                         {t('测试连接')}
@@ -2928,13 +2937,15 @@ const ConversationLog = () => {
                     <Col xs={24} sm={12} lg={8}>
                       <Form.InputNumber
                         field='s3.upload_concurrency'
-                        label={t('S3 上传并发数')}
+                        label={t('S3 upload concurrency')}
                         min={1}
                         max={32}
                         step={1}
                         precision={0}
                         style={{ width: '100%' }}
-                        extraText={t('单个导出任务内同时上传的分片数量')}
+                        extraText={t(
+                          'Maximum simultaneous file uploads per enabled target. Each job allows 32 in total. Each target gets the lower of this setting and 32 ÷ the number of enabled targets, rounded down.',
+                        )}
                         disabled={!settings.s3?.enabled}
                         onChange={(value) =>
                           updateS3('upload_concurrency', value)
@@ -3030,6 +3041,7 @@ const ConversationLog = () => {
                             size='small'
                             icon={<IconRefresh />}
                             loading={s3RotationStatusLoading}
+                            disabled={Boolean(proxyIssue(settings.s3))}
                             onClick={() => loadS3RotationStatus(true)}
                           >
                             {t('刷新')}
@@ -3038,6 +3050,12 @@ const ConversationLog = () => {
                       </Col>
                     )}
                   </Row>
+                  <S3ProxyFields
+                    s3={settings.s3}
+                    target={settings.s3}
+                    disabled={settingsSaving || !settings.s3?.enabled}
+                    onChange={(proxy) => updateS3('proxy', proxy)}
+                  />
                   <S3AdditionalTargets
                     s3={settings.s3}
                     disabled={settingsSaving}

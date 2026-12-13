@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/xml"
 	"errors"
@@ -36,8 +37,8 @@ const (
 )
 
 var (
-	s3SinglePutThresholdBytes  = int64(512) << 20
-	s3MultipartDefaultPartSize = int64(128) << 20
+	s3MultipartDefaultPartSize = int64(32) << 20
+	s3SinglePutThresholdBytes  = s3MultipartDefaultPartSize
 	s3EmptyPayloadHash         = sha256HexString("")
 	errS3PartMissingETag       = errors.New("S3 multipart part returned empty ETag")
 )
@@ -71,6 +72,7 @@ type conversationS3UploadTaskQueue struct {
 	job     *model.ConversationExportJob
 	setting conversation_log_setting.S3Setting
 	client  *http.Client
+	batch   *s3UploadBatch
 
 	errMu    sync.Mutex
 	firstErr error
@@ -132,7 +134,7 @@ func uploadConversationExportArtifactsToS3(ctx context.Context, job *model.Conve
 	if job == nil {
 		return fmt.Errorf("missing export job")
 	}
-	uploader, err := newConversationExportS3Fanout(ctx, job, conversation_log_setting.GetSetting().S3)
+	uploader, err := newConversationExportS3Fanout(ctx, job, conversation_log_setting.GetSetting().S3, conversation_log_setting.CurrentS3UploadConcurrency)
 	if err != nil {
 		return err
 	}
@@ -167,7 +169,11 @@ func uploadConversationExportS3Tasks(ctx context.Context, job *model.Conversatio
 	if len(tasks) == 0 {
 		return nil
 	}
-	queue := newConversationS3UploadTaskQueue(ctx, job, setting, newConversationS3HTTPClient())
+	client, err := newConversationS3HTTPClient(setting)
+	if err != nil {
+		return err
+	}
+	queue := newConversationS3UploadTaskQueue(ctx, job, setting, client, nil)
 	for _, task := range tasks {
 		if err := queue.Submit(ctx, task); err != nil {
 			queue.CancelAndWait()
@@ -177,73 +183,80 @@ func uploadConversationExportS3Tasks(ctx context.Context, job *model.Conversatio
 	return queue.Wait()
 }
 
-func newConversationS3UploadTaskQueue(ctx context.Context, job *model.ConversationExportJob, setting conversation_log_setting.S3Setting, client *http.Client, limiters ...chan struct{}) *conversationS3UploadTaskQueue {
+func newConversationS3UploadTaskQueue(ctx context.Context, job *model.ConversationExportJob, setting conversation_log_setting.S3Setting, client *http.Client, batch *s3UploadBatch) *conversationS3UploadTaskQueue {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	concurrency := setting.UploadConcurrency
-	if concurrency <= 0 {
-		concurrency = 4
+	if batch == nil {
+		// Standalone uploads use their explicit settings, not the job config.
+		_, ceiling := conversation_log_setting.S3UploadConcurrencyBounds()
+		n := setting.UploadConcurrency
+		if n <= 0 {
+			n = 4
+		}
+		batch = &s3UploadBatch{jobID: job.JobId, currentLimit: func() int { return n }, perTargetCap: ceiling, active: make(map[int]string)}
 	}
-	minConcurrency, maxConcurrency := conversation_log_setting.S3UploadConcurrencyBounds()
-	if concurrency < minConcurrency {
-		concurrency = minConcurrency
-	}
-	if concurrency > maxConcurrency {
-		concurrency = maxConcurrency
-	}
-
 	uploadCtx, cancel := context.WithCancel(ctx)
-	if client == nil {
-		client = newConversationS3HTTPClient()
-	}
 	queue := &conversationS3UploadTaskQueue{
 		ctx:     uploadCtx,
 		cancel:  cancel,
-		taskCh:  make(chan conversationS3UploadTask, concurrency),
+		taskCh:  make(chan conversationS3UploadTask),
+		batch:   batch,
 		job:     job,
 		setting: setting,
 		client:  client,
 	}
 
-	var limiter chan struct{}
-	if len(limiters) > 0 {
-		limiter = limiters[0]
-	}
-	for i := 0; i < concurrency; i++ {
-		queue.wg.Add(1)
-		go func() {
-			defer queue.wg.Done()
-			for task := range queue.taskCh {
-				if err := queue.ctx.Err(); err != nil {
-					queue.setErr(err)
-					return
-				}
-				if strings.TrimSpace(task.Progress) != "" {
-					updateJobProgress(job.JobId, map[string]interface{}{
-						"progress": task.Progress,
-					})
-				}
-				if limiter != nil {
-					select {
-					case limiter <- struct{}{}:
-					case <-queue.ctx.Done():
-						queue.setErr(queue.ctx.Err())
-						return
-					}
-				}
-				err := uploadConversationExportArtifactToS3(queue.ctx, client, job, setting, task.Target)
-				if limiter != nil {
-					<-limiter
-				}
-				if err != nil {
-					queue.setErr(err)
-					return
-				}
-			}
-		}()
-	}
+	queue.wg.Go(queue.dispatch)
 	return queue
+}
+
+// Accept metadata even when every slot is busy, so the shared producer
+// can keep feeding healthy destinations. Files stay on disk; only active
+// tasks open a file or allocate a copy buffer. Drain in-flight writes on
+// cancellation before Wait returns or any cleanup may begin.
+func (q *conversationS3UploadTaskQueue) dispatch() {
+	in := q.taskCh
+	var pending []conversationS3UploadTask
+	done := make(chan struct{}, q.batch.perTargetCap)
+	running := 0
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	defer q.client.CloseIdleConnections()
+	for in != nil || len(pending) > 0 || running > 0 {
+		if q.ctx.Err() != nil {
+			for range running {
+				<-done
+			}
+			return
+		}
+		if len(pending) > 0 && running < q.batch.limit() {
+			task := pending[0]
+			pending[0] = conversationS3UploadTask{}
+			pending = pending[1:]
+			running++
+			go func() {
+				defer func() { done <- struct{}{} }()
+				if err := q.upload(task); err != nil {
+					q.setErr(err)
+				}
+			}()
+			continue
+		}
+		select {
+		case <-q.ctx.Done():
+		case task, ok := <-in:
+			if ok {
+				pending = append(pending, task)
+			} else {
+				in = nil
+			}
+		case <-done:
+			running--
+		case <-ticker.C:
+			// A raised limit must also wake a queue blocked behind slow PUTs.
+		}
+	}
 }
 
 func (q *conversationS3UploadTaskQueue) Submit(ctx context.Context, task conversationS3UploadTask) error {
@@ -320,7 +333,7 @@ func (q *conversationS3UploadTaskQueue) setErr(err error) {
 	q.errMu.Unlock()
 }
 
-func newConversationExportS3ShardUploadPipeline(ctx context.Context, job *model.ConversationExportJob, setting conversation_log_setting.S3Setting, at time.Time, limiters ...chan struct{}) (*conversationExportS3ShardUploadPipeline, error) {
+func newConversationExportS3ShardUploadPipeline(ctx context.Context, job *model.ConversationExportJob, setting conversation_log_setting.S3Setting, at time.Time, batch *s3UploadBatch) (*conversationExportS3ShardUploadPipeline, error) {
 	if job == nil {
 		return nil, fmt.Errorf("missing export job")
 	}
@@ -329,13 +342,17 @@ func newConversationExportS3ShardUploadPipeline(ctx context.Context, job *model.
 		return nil, err
 	}
 	setting.Prefix = dailyS3ExportPrefix(setting.Prefix, setting.RotationEnabled, at)
-	client := newConversationS3HTTPClient()
-	planner, err := newConversationExportS3ShardUploadPlanner(ctx, job, setting, client)
+	client, err := newConversationS3HTTPClient(setting)
 	if err != nil {
 		return nil, err
 	}
+	planner, err := newConversationExportS3ShardUploadPlanner(ctx, job, setting, client)
+	if err != nil {
+		client.CloseIdleConnections()
+		return nil, err
+	}
 	return &conversationExportS3ShardUploadPipeline{
-		queue:     newConversationS3UploadTaskQueue(ctx, job, setting, client, limiters...),
+		queue:     newConversationS3UploadTaskQueue(ctx, job, setting, client, batch),
 		planner:   planner,
 		nextIndex: 1,
 		pending:   make(map[int]TopManifestShard),
@@ -493,60 +510,6 @@ func validateConversationS3Setting(setting conversation_log_setting.S3Setting) e
 	return conversation_log_setting.ValidateS3Setting(setting)
 }
 
-func TestConversationS3Connection(ctx context.Context, setting conversation_log_setting.S3Setting) (ConversationS3ConnectionTestResult, error) {
-	setting = normalizeConversationS3Setting(setting)
-	result := ConversationS3ConnectionTestResult{
-		Endpoint: setting.Endpoint,
-		Region:   setting.Region,
-		Bucket:   setting.Bucket,
-	}
-	if err := validateConversationS3Setting(setting); err != nil {
-		return result, err
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	defer cancel()
-
-	endpointURL, err := normalizeS3Endpoint(setting.Endpoint)
-	if err != nil {
-		return result, err
-	}
-	objectKey := buildS3ObjectKey(setting.Prefix, "connection-test", fmt.Sprintf("new-api-s3-test-%d.txt", time.Now().UnixNano()))
-	result.ObjectKey = objectKey
-	payload := []byte("new-api conversation log s3 connection test\n")
-	payloadHash := sha256HexString(string(payload))
-	client := newConversationS3HTTPClient()
-
-	var lastErr error
-	for _, pathStyle := range s3UploadAddressingStyles(setting) {
-		etag, cleanupErr, err := testS3ConnectionWithStyle(ctx, client, setting, endpointURL, objectKey, payload, payloadHash, pathStyle)
-		if err == nil {
-			result.AddressingStyle = s3AddressingStyleName(pathStyle)
-			result.ETag = strings.Trim(etag, `"`)
-			if cleanupErr != nil {
-				result.CleanupError = redactS3UploadError(cleanupErr.Error(), setting)
-			}
-			return result, nil
-		}
-		lastErr = err
-	}
-	if lastErr != nil {
-		return result, fmt.Errorf("test S3 connection: %s", redactS3UploadError(lastErr.Error(), setting))
-	}
-	return result, fmt.Errorf("test S3 connection failed")
-}
-
-func testS3ConnectionWithStyle(ctx context.Context, client *http.Client, setting conversation_log_setting.S3Setting, endpointURL *url.URL, objectKey string, payload []byte, payloadHash string, pathStyle bool) (string, error, error) {
-	etag, err := putS3ObjectBytes(ctx, client, setting, endpointURL, objectKey, payload, payloadHash, pathStyle)
-	if err != nil {
-		return "", nil, err
-	}
-	cleanupErr := deleteS3Object(ctx, client, setting, endpointURL, objectKey, pathStyle)
-	return etag, cleanupErr, nil
-}
-
 func s3AddressingStyleName(pathStyle bool) string {
 	if pathStyle {
 		return "path"
@@ -556,6 +519,7 @@ func s3AddressingStyleName(pathStyle bool) string {
 
 func normalizeConversationS3Setting(setting conversation_log_setting.S3Setting) conversation_log_setting.S3Setting {
 	setting.Endpoint = strings.TrimSpace(setting.Endpoint)
+	setting.Proxy.URL = strings.TrimSpace(setting.Proxy.URL)
 	setting.Region = strings.TrimSpace(setting.Region)
 	setting.Bucket = strings.TrimSpace(setting.Bucket)
 	setting.AccessKey = strings.TrimSpace(setting.AccessKey)
@@ -604,7 +568,11 @@ func buildS3ObjectKey(prefix, dirName, fileName string) string {
 	return path.Join(parts...)
 }
 
-func uploadConversationExportArtifactToS3(ctx context.Context, client *http.Client, job *model.ConversationExportJob, setting conversation_log_setting.S3Setting, target s3UploadTarget) error {
+func (q *conversationS3UploadTaskQueue) upload(task conversationS3UploadTask) error {
+	ctx, client, job, setting, target := q.ctx, q.client, q.job, q.setting, task.Target
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	setting = normalizeConversationS3Setting(setting)
 	now := common.GetTimestamp()
 	info, err := os.Stat(target.LocalPath)
@@ -630,6 +598,8 @@ func uploadConversationExportArtifactToS3(ctx context.Context, client *http.Clie
 		return fmt.Errorf("create S3 upload log: %w", err)
 	}
 
+	q.batch.update(log.Id, fmt.Sprintf("%s [%s]", task.Progress, setting.Bucket))
+	defer q.batch.update(log.Id, "")
 	progress := func(uploadedBytes, totalBytes int64, partNumber, totalParts int) {
 		if totalParts <= 1 || totalBytes <= 0 {
 			return
@@ -638,9 +608,7 @@ func uploadConversationExportArtifactToS3(ctx context.Context, client *http.Clie
 		if pct > 100 {
 			pct = 100
 		}
-		updateJobProgress(job.JobId, map[string]interface{}{
-			"progress": fmt.Sprintf("uploading S3 object %s part %d/%d (%.1f%%)", target.FileName, partNumber, totalParts, pct),
-		})
+		q.batch.update(log.Id, fmt.Sprintf("uploading S3 object %s part %d/%d (%.1f%%) [%s]", target.FileName, partNumber, totalParts, pct, setting.Bucket))
 	}
 	observe, release := conversationS3Live.track(log.Id)
 	defer release()
@@ -670,14 +638,19 @@ func uploadConversationExportArtifactToS3(ctx context.Context, client *http.Clie
 func uploadS3ObjectFromFile(ctx context.Context, client *http.Client, setting conversation_log_setting.S3Setting, localPath, objectKey string, onProgress s3UploadProgress) (s3UploadResult, error) {
 	setting = normalizeConversationS3Setting(setting)
 	if client == nil {
-		client = newConversationS3HTTPClient()
+		var err error
+		client, err = newConversationS3HTTPClient(setting)
+		if err != nil {
+			return s3UploadResult{}, err
+		}
+		defer client.CloseIdleConnections()
 	}
 	info, err := os.Stat(localPath)
 	if err != nil {
 		return s3UploadResult{}, err
 	}
 	fileSize := info.Size()
-	if fileSize >= s3SinglePutThresholdBytes {
+	if fileSize > s3SinglePutThresholdBytes {
 		return uploadS3ObjectMultipart(ctx, client, setting, localPath, objectKey, fileSize, onProgress)
 	}
 	payloadFileSize, payloadHash, err := hashFileSHA256(localPath)
@@ -688,27 +661,41 @@ func uploadS3ObjectFromFile(ctx context.Context, client *http.Client, setting co
 }
 
 func uploadS3ObjectSingleWithStyles(ctx context.Context, client *http.Client, setting conversation_log_setting.S3Setting, localPath, objectKey, payloadHash string, fileSize int64, onProgress s3UploadProgress) (s3UploadResult, error) {
-	var lastErr error
 	styles := s3UploadAddressingStyles(setting)
-	for i, pathStyle := range styles {
+	// Addressing fallbacks and slow sends share one attempt budget.
+	for attempt := 1; ; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return s3UploadResult{}, err
 		}
-		state := s3TransferState{Part: 1, Parts: 1, Attempt: i + 1, Total: fileSize}
-		etag, last, err := putS3Object(ctx, client, setting, localPath, objectKey, payloadHash, state, pathStyle)
+		state := s3TransferState{Part: 1, Parts: 1, Attempt: attempt, Total: fileSize}
+		etag, last, err := putS3Object(ctx, client, setting, localPath, objectKey, payloadHash, state, styles[0])
 		if err == nil {
 			if onProgress != nil {
 				onProgress(fileSize, fileSize, 1, 1)
 			}
 			return s3UploadResult{ContentSHA256: payloadHash, ETag: strings.Trim(etag, `"`), FileSize: fileSize}, nil
 		}
-		if i+1 < len(styles) && ctx.Err() == nil && !last.LastProgress.IsZero() {
+		if ctx.Err() != nil {
+			return s3UploadResult{}, ctx.Err()
+		}
+		if attempt == s3MaxPutAttempts {
+			return s3UploadResult{}, err
+		}
+		if errors.Is(err, errS3TransferSlow) {
+			if err := last.waitForRetry(ctx, time.Second<<(attempt-1)); err != nil {
+				return s3UploadResult{}, err
+			}
+			continue
+		}
+		if len(styles) == 1 {
+			return s3UploadResult{}, err
+		}
+		styles = styles[1:]
+		if !last.LastProgress.IsZero() {
 			last.Phase = "retrying"
 			last.publish(ctx)
 		}
-		lastErr = err
 	}
-	return s3UploadResult{}, lastErr
 }
 
 func s3UploadAddressingStyles(setting conversation_log_setting.S3Setting) []bool {
@@ -869,7 +856,6 @@ func initiateS3MultipartUpload(ctx context.Context, client *http.Client, setting
 // UploadPart is idempotent for a fixed (key, upload ID, part number).
 // Reopen the exact byte range and sign a fresh request on every attempt.
 func uploadS3MultipartPartWithRetry(ctx context.Context, client *http.Client, setting conversation_log_setting.S3Setting, endpointURL *url.URL, objectKey, uploadID string, state s3TransferState, file io.ReaderAt, partBytes int64, payloadHash string, pathStyle bool) (string, error) {
-	const maxAttempts = 1 + 5 // Initial upload plus five retries.
 	reqURL := buildS3ObjectURL(endpointURL, setting.Bucket, objectKey, pathStyle)
 	q := reqURL.Query()
 	q.Set("partNumber", strconv.Itoa(state.Part))
@@ -890,13 +876,39 @@ func uploadS3MultipartPartWithRetry(ctx context.Context, client *http.Client, se
 		if ctx.Err() != nil {
 			return "", ctx.Err()
 		}
-		if attempt == maxAttempts || !retryableS3PartError(err) {
+		if attempt == s3MaxPutAttempts || !retryableS3PartError(err) {
 			return "", fmt.Errorf("upload part %d (attempt %d): %w", state.Part, attempt, err)
 		}
 		if err := last.waitForRetry(ctx, time.Second<<(attempt-1)); err != nil {
 			return "", err
 		}
 	}
+}
+
+// A malformed proxy handshake can put arbitrary bytes (including a Basic
+// auth header) into a net/http error. Keep the cause for retry classification
+// but never propagate its text to the job log or the settings UI.
+type s3ProxyTransportError struct{ cause error }
+
+func (e *s3ProxyTransportError) Error() string {
+	if status, ok := errors.AsType[*s3ProxyConnectError](e.cause); ok {
+		return status.Error()
+	}
+	if errors.Is(e.cause, context.DeadlineExceeded) {
+		return "S3 request through proxy timed out"
+	}
+	if _, ok := errors.AsType[*tls.CertificateVerificationError](e.cause); ok {
+		return "S3 TLS verification failed while using proxy"
+	}
+	return "S3 request through proxy failed"
+}
+
+func (e *s3ProxyTransportError) Unwrap() error { return e.cause }
+
+type s3ProxyConnectError struct{ status int }
+
+func (e *s3ProxyConnectError) Error() string {
+	return fmt.Sprintf("S3 proxy CONNECT failed (HTTP %d)", e.status)
 }
 
 type s3HTTPError struct {
@@ -919,7 +931,9 @@ func retryableS3PartError(err error) bool {
 	if e, ok := errors.AsType[net.Error](err); ok && e.Timeout() {
 		return true
 	}
-	return errors.Is(err, errS3TransferStalled) || errors.Is(err, errS3ResponseTimeout) || errors.Is(err, errS3PartMissingETag) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNREFUSED)
+	return errors.Is(err, errS3TransferSlow) || errors.Is(err, errS3TransferStalled) || errors.Is(err, errS3ResponseTimeout) ||
+		errors.Is(err, errS3PartMissingETag) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNREFUSED)
 }
 
 func completeS3MultipartUpload(ctx context.Context, client *http.Client, setting conversation_log_setting.S3Setting, endpointURL *url.URL, objectKey, uploadID string, parts []s3CompletedPart, pathStyle bool) (string, error) {
@@ -978,26 +992,6 @@ func putS3Object(ctx context.Context, client *http.Client, setting conversation_
 	return state.put(ctx, client, setting, reqURL, file, state.Total, payloadHash)
 }
 
-func putS3ObjectBytes(ctx context.Context, client *http.Client, setting conversation_log_setting.S3Setting, endpointURL *url.URL, objectKey string, payload []byte, payloadHash string, pathStyle bool) (string, error) {
-	reqURL := buildS3ObjectURL(endpointURL, setting.Bucket, objectKey, pathStyle)
-	resp, err := sendS3Request(ctx, client, http.MethodPut, reqURL, bytes.NewReader(payload), int64(len(payload)), payloadHash, setting)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-	return strings.Trim(resp.Header.Get("ETag"), `"`), nil
-}
-
-func deleteS3Object(ctx context.Context, client *http.Client, setting conversation_log_setting.S3Setting, endpointURL *url.URL, objectKey string, pathStyle bool) error {
-	reqURL := buildS3ObjectURL(endpointURL, setting.Bucket, objectKey, pathStyle)
-	resp, err := sendS3Request(ctx, client, http.MethodDelete, reqURL, http.NoBody, 0, s3EmptyPayloadHash, setting)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	return nil
-}
-
 func sendS3Request(ctx context.Context, client *http.Client, method string, reqURL *url.URL, body io.Reader, contentLength int64, payloadHash string, setting conversation_log_setting.S3Setting) (*http.Response, error) {
 	if body == nil {
 		body = http.NoBody
@@ -1013,6 +1007,9 @@ func sendS3Request(ctx context.Context, client *http.Client, method string, reqU
 
 	resp, err := client.Do(req)
 	if err != nil {
+		if strings.TrimSpace(setting.Proxy.URL) != "" {
+			return nil, &s3ProxyTransportError{cause: err}
+		}
 		return nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -1150,9 +1147,14 @@ func sha256HexString(value string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func newConversationS3HTTPClient() *http.Client {
+func newConversationS3HTTPClient(setting conversation_log_setting.S3Setting) (*http.Client, error) {
+	proxyURL, err := setting.Proxy.TransportURL(setting.Endpoint)
+	if err != nil {
+		return nil, err
+	}
+	// A nil Proxy is deliberately direct, independent of process-wide proxy
+	// variables. A non-nil proxy and its pool belong to this destination alone.
 	transport := &http.Transport{
-		Proxy:             http.ProxyFromEnvironment,
 		ForceAttemptHTTP2: true,
 		// Without these timeouts an unresponsive S3 endpoint (e.g. a stalled
 		// upload that never returns a response) makes client.Do block forever,
@@ -1167,7 +1169,25 @@ func newConversationS3HTTPClient() *http.Client {
 		IdleConnTimeout:       90 * time.Second,
 		ExpectContinueTimeout: 10 * time.Second,
 	}
-	if common.TLSInsecureSkipVerify {
+	if proxyURL != nil {
+		// The S3 request (including SigV4) is sent only AFTER establishing
+		// the tunnel and verifying the origin certificate. Never downgrade,
+		// even on installations that allow insecure TLS for other traffic.
+		transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+		transport.Proxy = func(r *http.Request) (*url.URL, error) {
+			if r.URL.Scheme != "https" || r.URL.User != nil {
+				return nil, errors.New("An S3 proxy requires an HTTPS storage endpoint")
+			}
+			return proxyURL, nil
+		}
+		transport.OnProxyConnectResponse = func(_ context.Context, _ *url.URL, _ *http.Request, resp *http.Response) error {
+			if resp.StatusCode != http.StatusOK {
+				// Do not expose a proxy-supplied reason phrase.
+				return &s3ProxyConnectError{status: resp.StatusCode}
+			}
+			return nil
+		}
+	} else if common.TLSInsecureSkipVerify {
 		transport.TLSClientConfig = common.InsecureTLSConfig
 	}
 	return &http.Client{
@@ -1175,13 +1195,14 @@ func newConversationS3HTTPClient() *http.Client {
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
-	}
+	}, nil
 }
 
 func redactS3UploadError(message string, setting conversation_log_setting.S3Setting) string {
-	replacer := strings.NewReplacer(
-		setting.AccessKey, "[access_key]",
-		setting.SecretKey, "[secret_key]",
-	)
-	return replacer.Replace(message)
+	for _, value := range []string{setting.AccessKey, setting.SecretKey, setting.Proxy.Password, setting.Proxy.SealedPassword} {
+		if value != "" {
+			message = strings.ReplaceAll(message, value, "[redacted]")
+		}
+	}
+	return message
 }

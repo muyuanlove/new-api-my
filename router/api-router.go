@@ -270,6 +270,7 @@ func SetApiRouter(router *gin.Engine) {
 			conversationLogRoute.POST("/backfill_non_compliant", controller.BackfillNonCompliantConversationLogs)
 			conversationLogRoute.PUT("/settings", controller.UpdateConversationLogSettings)
 			conversationLogRoute.POST("/s3/test", controller.TestConversationLogS3Connection)
+			conversationLogRoute.POST("/s3/speed_test", middleware.UserCriticalRateLimit("s3-speed-test"), controller.TestConversationLogS3UploadSpeed)
 			conversationLogRoute.POST("/s3/rotation_status", controller.GetConversationLogS3RotationStatus)
 			conversationLogRoute.GET("/export_jobs/bounds", controller.ExportJobShardBounds)
 			conversationLogRoute.GET("/export_jobs/runtime", controller.GetExportJobRuntime)

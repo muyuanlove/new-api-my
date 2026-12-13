@@ -48,3 +48,7 @@ go.work.sum
 
 web/classic/node_modules
 web/classic/dist
+
+# S3 proxy encryption key (local installations)
+.s3-proxy.key
+.s3-proxy-key-*

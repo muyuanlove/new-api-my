@@ -33,6 +33,21 @@ type conversationLogFilterPayload struct {
 	Mode             string `json:"mode"`
 }
 
+func conversationLogSettingsResponse() conversation_log_setting.ConversationLogSetting {
+	common.OptionMapRWMutex.RLock()
+	settings := conversation_log_setting.GetSetting()
+	common.OptionMapRWMutex.RUnlock()
+	settings.S3.RedactProxyPasswords()
+	return settings
+}
+
+func resolveS3ProxyCredentials(s *conversation_log_setting.S3Setting, persist bool) error {
+	common.OptionMapRWMutex.RLock()
+	saved := conversation_log_setting.GetSetting().S3
+	common.OptionMapRWMutex.RUnlock()
+	return s.ResolveProxyPasswords(saved, persist)
+}
+
 func GetConversationLogSummary(c *gin.Context) {
 	summary, err := model.GetConversationLogSummaryCached()
 	if err != nil {
@@ -40,7 +55,8 @@ func GetConversationLogSummary(c *gin.Context) {
 		return
 	}
 	minBatch, maxBatch := conversation_log_setting.ExportBatchSizeBounds()
-	setting := conversation_log_setting.GetSetting()
+	setting := conversationLogSettingsResponse()
+	c.Header("Cache-Control", "no-store")
 	common.ApiSuccess(c, gin.H{
 		"summary":                     summary,
 		"settings":                    setting,
@@ -246,6 +262,10 @@ func UpdateConversationLogSettings(c *gin.Context) {
 		return
 	}
 	if req.S3 != nil {
+		if err := resolveS3ProxyCredentials(req.S3, true); err != nil {
+			common.ApiError(c, err)
+			return
+		}
 		if err := conversation_log_setting.ValidateS3Setting(*req.S3); err != nil {
 			common.ApiError(c, err)
 			return
@@ -332,7 +352,7 @@ func UpdateConversationLogSettings(c *gin.Context) {
 			common.ApiError(c, err)
 			return
 		}
-		if err := model.UpdateOption("conversation_log_setting.s3", string(data)); err != nil {
+		if err := model.UpdateOptionsBulk(map[string]string{"conversation_log_setting.s3": string(data)}); err != nil {
 			common.ApiError(c, err)
 			return
 		}
@@ -607,7 +627,8 @@ func UpdateConversationLogSettings(c *gin.Context) {
 			return
 		}
 	}
-	common.ApiSuccess(c, conversation_log_setting.GetSetting())
+	c.Header("Cache-Control", "no-store")
+	common.ApiSuccess(c, conversationLogSettingsResponse())
 }
 
 func updateConversationExportBatchSize(key string, value int) error {
@@ -629,10 +650,26 @@ func updateConversationLogInt64Setting(key string, value int64, minValue int64, 
 	return model.UpdateOption("conversation_log_setting."+key, strconv.FormatInt(value, 10))
 }
 
-func TestConversationLogS3Connection(c *gin.Context) {
+// Single-target operations never inherit a different bucket's credentials.
+// A saved password reference can be used without echoing any secrets.
+func readConversationS3Target(c *gin.Context) (conversation_log_setting.S3Setting, bool) {
+	c.Header("Cache-Control", "no-store")
 	var setting conversation_log_setting.S3Setting
 	if err := common.DecodeJson(c.Request.Body, &setting); err != nil {
 		common.ApiError(c, err)
+		return setting, false
+	}
+	setting.AdditionalTargets = nil
+	if err := resolveS3ProxyCredentials(&setting, false); err != nil {
+		common.ApiError(c, err)
+		return setting, false
+	}
+	return setting, true
+}
+
+func TestConversationLogS3Connection(c *gin.Context) {
+	setting, ok := readConversationS3Target(c)
+	if !ok {
 		return
 	}
 	result, err := service.TestConversationS3Connection(c.Request.Context(), setting)
@@ -643,10 +680,22 @@ func TestConversationLogS3Connection(c *gin.Context) {
 	common.ApiSuccess(c, result)
 }
 
-func GetConversationLogS3RotationStatus(c *gin.Context) {
-	var setting conversation_log_setting.S3Setting
-	if err := common.DecodeJson(c.Request.Body, &setting); err != nil {
+func TestConversationLogS3UploadSpeed(c *gin.Context) {
+	setting, ok := readConversationS3Target(c)
+	if !ok {
+		return
+	}
+	result, err := service.TestConversationS3UploadSpeed(c.Request.Context(), setting)
+	if err != nil {
 		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccess(c, result)
+}
+
+func GetConversationLogS3RotationStatus(c *gin.Context) {
+	setting, ok := readConversationS3Target(c)
+	if !ok {
 		return
 	}
 	result, err := service.GetConversationS3RotationStatus(c.Request.Context(), setting)

@@ -747,7 +747,7 @@ func executeExportJob(ctx context.Context, job *model.ConversationExportJob) err
 
 	var s3Uploader conversationExportS3Uploader
 	if job.S3Upload {
-		uploader, err := newConversationExportS3Fanout(ctx, job, s3Setting)
+		uploader, err := newConversationExportS3Fanout(ctx, job, s3Setting, conversation_log_setting.CurrentS3UploadConcurrency)
 		if err != nil {
 			return err
 		}

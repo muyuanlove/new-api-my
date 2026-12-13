@@ -408,6 +408,23 @@ function mockConversationSettings(initialSettings, capacity) {
   return writes;
 }
 
+test('opening S3 settings explains per-target limits and which changes affect running jobs', async () => {
+  mockConversationSettings({ s3: fixture() });
+  render(<ConversationLog />);
+  fireEvent.click(await screen.findByRole('tab', { name: /采集配置/ }));
+  const region = await screen.findByRole('region', {
+    name: 'Additional S3 targets',
+  });
+  expect(
+    screen.getByText(/simultaneous file uploads per enabled target/i),
+  ).toHaveTextContent(/32 .*rounded down/);
+  expect(region).toHaveTextContent(/running jobs on this instance.*1 second/i);
+  expect(region).toHaveTextContent(/does not cancel uploads in progress/i);
+  expect(region).toHaveTextContent(
+    /targets, credentials and cleanup settings stay fixed/i,
+  );
+});
+
 const capacitySwitchLabel = 'Capacity cleanup may delete unexported data';
 const partitionSwitchLabel =
   'Discard rejected records in expired PostgreSQL partitions';
@@ -642,3 +659,287 @@ test.each([false, true])(
     }
   },
 );
+
+test('speed tests isolate the selected proxy and direct route without saving either', async () => {
+  const s3 = fixture();
+  s3.proxy = {
+    url: 'socks5://other.invalid:1080',
+    username: 'unrelated',
+    password: 'other-secret',
+  };
+  const target = s3.additional_targets[0];
+  target.proxy = {
+    url: 'http://proxy.invalid:8080',
+    username: 'test-user',
+    password_ref: 'saved-proxy-ref',
+  };
+  const requests = [];
+  api.defaults.adapter = async (config) => {
+    const payload = JSON.parse(config.data);
+    requests.push({ url: config.url, payload });
+    return response(config, {
+      success: true,
+      data: {
+        route: payload.proxy ? 'http' : 'direct',
+        upload_bytes_per_second: payload.proxy ? 2097152 : 1048576,
+        elapsed_ms: payload.proxy ? 500 : 1000,
+        cleanup_failed: !payload.proxy,
+      },
+    });
+  };
+  render(<Editor s3={s3} />);
+  const password = screen.getByLabelText('Proxy password');
+  expect(password).toHaveAttribute('type', 'password');
+  expect(password).toHaveValue('');
+  expect(password).toHaveAttribute(
+    'placeholder',
+    'Saved. Enter a new password to replace it',
+  );
+  fireEvent.click(screen.getByRole('button', { name: 'Test proxy speed' }));
+  expect(await screen.findByText(/2.00 MB\/s/)).toBeInTheDocument();
+  fireEvent.click(screen.getByRole('button', { name: 'Test direct speed' }));
+  expect(await screen.findByText(/1.00 MB\/s/)).toBeInTheDocument();
+  expect(screen.getByText(/2.00 MB\/s/)).toBeInTheDocument();
+  expect(screen.getByText(/测试对象清理失败/)).toBeInTheDocument();
+  expect(requests).toHaveLength(2);
+  for (const request of requests) {
+    expect(request.url).toBe('/api/conversation_logs/s3/speed_test');
+    expect(request.payload.bucket).toBe(target.bucket);
+    expect(request.payload).not.toHaveProperty('additional_targets');
+    expect(JSON.stringify(request.payload)).not.toContain('other-secret');
+    expect(JSON.stringify(request.payload)).not.toContain(
+      'fake-primary-secret',
+    );
+  }
+  expect(requests[0].payload.proxy).toEqual(target.proxy);
+  expect(requests[1].payload).not.toHaveProperty('proxy');
+  fireEvent.change(screen.getByLabelText('S3 proxy URL'), {
+    target: { value: 'socks5://next.invalid:1080' },
+  });
+  expect(screen.queryByText(/MB\/s/)).not.toBeInTheDocument();
+  expect(
+    screen.getByRole('button', { name: 'Test proxy speed' }),
+  ).toBeDisabled();
+  expect(password).not.toHaveAttribute(
+    'placeholder',
+    'Saved. Enter a new password to replace it',
+  );
+  fireEvent.change(password, { target: { value: 'updated-proxy-fixture' } });
+  expect(
+    screen.getByRole('button', { name: 'Test proxy speed' }),
+  ).toBeEnabled();
+  fireEvent.click(screen.getByRole('button', { name: '测试连接' }));
+  await screen.findByText('S3 连接测试成功');
+  expect(requests[2].payload.proxy).toEqual({
+    url: 'socks5://next.invalid:1080',
+    username: 'test-user',
+    password: 'updated-proxy-fixture',
+  });
+  expect(document.body.textContent).not.toContain('updated-proxy-fixture');
+});
+
+test('invalid proxy settings cannot send credentials, and clearing the address restores direct access', async () => {
+  const changed = vi.fn();
+  const s3 = fixture();
+  render(<Editor s3={s3} onChange={changed} />);
+  const url = screen.getByLabelText('S3 proxy URL');
+  const user = screen.getByLabelText('Proxy username');
+  const password = screen.getByLabelText('Proxy password');
+  expect(user).toBeDisabled();
+  expect(password).toBeDisabled();
+  expect(
+    screen.queryByRole('button', { name: 'Test proxy speed' }),
+  ).not.toBeInTheDocument();
+  for (const invalid of [
+    'socks5://user:pass@proxy.invalid:1080',
+    'ftp://proxy.invalid:21',
+    'http://proxy.invalid:99999',
+  ]) {
+    fireEvent.change(url, { target: { value: invalid } });
+    expect(
+      screen.getByRole('button', { name: 'Test proxy speed' }),
+    ).toBeDisabled();
+    expect(screen.getByRole('button', { name: '测试连接' })).toBeDisabled();
+  }
+  fireEvent.change(url, { target: { value: 'socks5://proxy.invalid:1080' } });
+  fireEvent.change(user, { target: { value: 'user' } });
+  expect(
+    screen.getByRole('button', { name: 'Test proxy speed' }),
+  ).toBeDisabled();
+  fireEvent.change(password, { target: { value: 'placeholder-password' } });
+  expect(
+    screen.getByRole('button', { name: 'Test proxy speed' }),
+  ).toBeEnabled();
+  fireEvent.change(screen.getByLabelText('S3 Endpoint'), {
+    target: { value: 'http://plaintext.invalid' },
+  });
+  expect(screen.getByRole('alert')).toHaveTextContent('HTTPS');
+  expect(
+    screen.getByRole('button', { name: 'Test proxy speed' }),
+  ).toBeDisabled();
+  fireEvent.change(url, { target: { value: '' } });
+  expect(user).toHaveValue('');
+  expect(password).toHaveValue('');
+  expect(
+    screen.getByRole('button', { name: 'Test direct speed' }),
+  ).toBeEnabled();
+  expect(changed.mock.lastCall[0].additional_targets[0].proxy).toEqual({
+    url: '',
+    username: '',
+  });
+});
+
+test('a late speed response cannot overwrite a different bucket or expose a raw failure', async () => {
+  let finish;
+  api.defaults.adapter = (config) =>
+    new Promise((resolve) => {
+      finish = () =>
+        resolve(
+          response(config, {
+            success: true,
+            data: {
+              route: 'direct',
+              elapsed_ms: 1000,
+              upload_bytes_per_second: 4194304,
+            },
+          }),
+        );
+    });
+  const s3 = fixture();
+  render(<Editor s3={s3} />);
+  fireEvent.click(screen.getByRole('button', { name: 'Test direct speed' }));
+  await waitFor(() => expect(finish).toBeTypeOf('function'));
+  fireEvent.change(screen.getByLabelText('S3 Bucket'), {
+    target: { value: 'different' },
+  });
+  await act(async () => finish());
+  expect(screen.queryByRole('status')).not.toBeInTheDocument();
+  api.defaults.adapter = async (config) =>
+    response(config, { success: false, message: 'sensitive-proxy-echo' });
+  fireEvent.click(screen.getByRole('button', { name: 'Test direct speed' }));
+  expect(await screen.findByRole('status')).toHaveTextContent(
+    'S3 upload speed test failed',
+  );
+  expect(document.body.textContent).not.toContain('sensitive-proxy-echo');
+});
+
+test('the proxy test shows only actionable failure categories, never an arbitrary error', async () => {
+  const s3 = fixture();
+  s3.additional_targets[0].proxy = { url: 'http://fixture.invalid:80' };
+  render(<Editor s3={s3} />);
+  for (const [message, expected] of [
+    ['S3 proxy CONNECT failed (HTTP 407)', 'proxy rejected authentication'],
+    [
+      'S3 TLS verification failed while using proxy',
+      'TLS certificate verification failed',
+    ],
+    ['S3 upload test timed out', 'upload test timed out'],
+    ['S3 did not confirm the test upload', 'did not confirm'],
+    [
+      'S3 proxy CONNECT failed (HTTP 407) sensitive-echo',
+      'S3 upload speed test failed',
+    ],
+  ]) {
+    api.defaults.adapter = async (config) =>
+      response(config, { success: false, message });
+    fireEvent.click(screen.getByRole('button', { name: 'Test proxy speed' }));
+    await waitFor(() =>
+      expect(screen.getByRole('status')).toHaveTextContent(expected),
+    );
+    expect(document.body.textContent).not.toContain('sensitive-echo');
+  }
+});
+
+test('primary proxy changes override stale form fields for speed, connection and save', async () => {
+  let s3 = fixture();
+  s3.proxy = {
+    url: 'http://old.invalid:8080',
+    username: 'old',
+    password_ref: 'obsolete',
+  };
+  const requests = [];
+  api.defaults.adapter = async (config) => {
+    if (
+      config.method === 'put' ||
+      config.url.endsWith('/s3/test') ||
+      config.url.endsWith('/s3/speed_test')
+    ) {
+      const payload = JSON.parse(config.data);
+      requests.push(payload);
+      if (config.method === 'put') {
+        s3 = {
+          ...payload.s3,
+          proxy: {
+            url: payload.s3.proxy.url,
+            username: payload.s3.proxy.username,
+            password_ref: 'saved',
+          },
+        };
+        return response(config, { success: true, data: { s3 } });
+      }
+      return response(config, {
+        success: true,
+        data: {
+          route: 'socks5',
+          elapsed_ms: 125,
+          upload_bytes_per_second: 8388608,
+        },
+      });
+    }
+    if (config.url.endsWith('/summary'))
+      return response(config, {
+        success: true,
+        data: { settings: { s3 }, summary: {} },
+      });
+    if (config.url === '/api/conversation_logs') {
+      return response(config, { success: true, data: { items: [], total: 0 } });
+    }
+    return response(config, { success: true, data: null });
+  };
+  render(<ConversationLog />);
+  fireEvent.click(await screen.findByRole('tab', { name: /采集配置/ }));
+  const primary = within(
+    (
+      await screen.findAllByRole('region', {
+        name: 'S3 proxy and upload speed',
+      })
+    )[0],
+  );
+  await waitFor(() =>
+    expect(primary.getByLabelText('S3 proxy URL')).toHaveValue(
+      'http://old.invalid:8080',
+    ),
+  );
+  const desired = {
+    url: 'socks5://new.invalid:1080',
+    username: 'fixture',
+    password: 'new-test-password',
+  };
+  fireEvent.change(primary.getByLabelText('S3 proxy URL'), {
+    target: { value: desired.url },
+  });
+  fireEvent.change(primary.getByLabelText('Proxy username'), {
+    target: { value: desired.username },
+  });
+  fireEvent.change(primary.getByLabelText('Proxy password'), {
+    target: { value: desired.password },
+  });
+  fireEvent.click(primary.getByRole('button', { name: 'Test proxy speed' }));
+  await primary.findByText(/8.00 MB\/s/);
+  fireEvent.click(screen.getAllByText('测试连接')[0].closest('button'));
+  await waitFor(() => expect(requests).toHaveLength(2));
+  expect(requests[0].proxy).toEqual(desired);
+  expect(requests[1].proxy).toEqual(desired);
+  expect(requests[0].bucket).toBe('primary');
+  expect(requests[0]).not.toHaveProperty('additional_targets');
+  fireEvent.click(screen.getByText('保存会话日志设置').closest('button'));
+  await waitFor(() => expect(requests).toHaveLength(3));
+  expect(requests[2].s3.proxy).toEqual(desired);
+  expect(requests[2].s3.additional_targets[0]).not.toHaveProperty('proxy');
+  await waitFor(() =>
+    expect(primary.getByLabelText('Proxy password')).toHaveValue(''),
+  );
+  expect(mergeS3FormValues(s3, { proxy: { url: 'stale' } }).proxy).toEqual(
+    s3.proxy,
+  );
+});

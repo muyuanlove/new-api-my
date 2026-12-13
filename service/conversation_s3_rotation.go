@@ -155,7 +155,11 @@ func uploadConversationExportShardsRotating(ctx context.Context, job *model.Conv
 		return nil
 	}
 
-	client := newConversationS3HTTPClient()
+	client, err := newConversationS3HTTPClient(setting)
+	if err != nil {
+		return err
+	}
+	defer client.CloseIdleConnections()
 	endpointURL, err := normalizeS3Endpoint(setting.Endpoint)
 	if err != nil {
 		return err
@@ -262,7 +266,11 @@ func conversationS3RotationStatusAt(ctx context.Context, setting conversation_lo
 	if err != nil {
 		return status, err
 	}
-	client := newConversationS3HTTPClient()
+	client, err := newConversationS3HTTPClient(setting)
+	if err != nil {
+		return status, err
+	}
+	defer client.CloseIdleConnections()
 	state, err := scanActiveRotationDir(ctx, client, setting, endpointURL, maxObjects)
 	if err != nil {
 		return status, fmt.Errorf("scan rotation directory: %s", redactS3UploadError(err.Error(), setting))

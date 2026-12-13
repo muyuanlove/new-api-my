@@ -409,7 +409,7 @@ func TestConversationS3FanoutConcurrencyAndCancellation(t *testing.T) {
 						break
 					}
 				}
-				if n == 2 {
+				if n == 4 {
 					once.Do(func() { close(reached) })
 				}
 				select {
@@ -427,7 +427,7 @@ func TestConversationS3FanoutConcurrencyAndCancellation(t *testing.T) {
 				},
 			}
 			job := newRotationTestJob(t.TempDir())
-			uploader, err := newConversationExportS3Fanout(ctx, job, setting)
+			uploader, err := newConversationExportS3Fanout(ctx, job, setting, func() int { return setting.UploadConcurrency })
 			require.NoError(t, err)
 			defer uploader.CancelAndWait()
 			// Both the primary and additional destinations are immutable snapshots.
@@ -470,7 +470,7 @@ func TestConversationS3FanoutConcurrencyAndCancellation(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				t.Fatal("fanout did not finish")
 			}
-			assert.LessOrEqual(t, peak.Load(), int32(2))
+			assert.Equal(t, int32(4), peak.Load())
 			var logs []*model.ConversationS3UploadLog
 			require.NoError(t, model.LOG_DB.Find(&logs).Error)
 			if !cancelJob {
@@ -480,6 +480,106 @@ func TestConversationS3FanoutConcurrencyAndCancellation(t *testing.T) {
 				assert.Contains(t, []string{"primary", "secondary"}, log.Bucket)
 			}
 		})
+	}
+}
+
+func TestConversationS3LiveConcurrencyAndProgress(t *testing.T) {
+	setupConversationExportJobTestDB(t)
+	old := conversation_log_setting.GetSetting().S3
+	save := func(s conversation_log_setting.S3Setting) {
+		data, err := common.Marshal(s)
+		require.NoError(t, err)
+		common.OptionMapRWMutex.Lock()
+		defer common.OptionMapRWMutex.Unlock()
+		updateConversationLogTestSettings(t, map[string]string{"s3": string(data)})
+	}
+	t.Cleanup(func() { save(old) })
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	started := make(chan string, 5)
+	release := map[string]chan struct{}{}
+	for i := 1; i <= 5; i++ {
+		release[fmt.Sprintf("shard-%d.gz", i)] = make(chan struct{})
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		if strings.HasPrefix(r.URL.Path, "/slow/") {
+			name := filepath.Base(r.URL.Path)
+			started <- name
+			select {
+			case <-release[name]:
+			case <-r.Context().Done():
+				return
+			case <-ctx.Done():
+				return
+			}
+		} else {
+			assert.True(t, strings.HasPrefix(r.URL.Path, "/fast/"), "running job changed destination")
+		}
+		w.Header().Set("ETag", "ok")
+	}))
+	defer server.Close()
+	s := conversation_log_setting.S3Setting{
+		Enabled: true, Endpoint: server.URL, Region: "test", Bucket: "slow", AccessKey: "ak", SecretKey: "sk", UploadConcurrency: 1,
+		AdditionalTargets: []conversation_log_setting.S3TargetSetting{{Enabled: true, Endpoint: server.URL, Region: "test", Bucket: "fast", AccessKey: "ak", SecretKey: "sk"}},
+	}
+	save(s)
+	job := newRotationTestJob(t.TempDir())
+	job.Status = model.ConversationExportJobStatusRunning
+	require.NoError(t, model.CreateConversationExportJob(job))
+	f, err := newConversationExportS3Fanout(ctx, job, s, conversation_log_setting.CurrentS3UploadConcurrency)
+	require.NoError(t, err)
+	defer f.CancelAndWait()
+	for i := 1; i <= 5; i++ {
+		file := fmt.Sprintf("shard-%d.gz", i)
+		require.NoError(t, os.WriteFile(filepath.Join(job.OutputDirectory, file), []byte("payload"), 0600))
+		require.NoError(t, f.SubmitShard(ctx, TopManifestShard{Index: i, File: file}))
+	}
+	done := make(chan error, 1)
+	go func() { done <- f.Wait(ctx) }()
+	next := func() string {
+		select {
+		case name := <-started:
+			return name
+		case err := <-done:
+			t.Fatalf("premature completion: %v", err)
+		case <-ctx.Done():
+			t.Fatal("upload did not start")
+		}
+		return ""
+	}
+	require.Equal(t, "shard-1.gz", next())
+	// One blocked bucket must neither throttle the other bucket nor
+	// advertise a queued file as uploading, even after Wait has started.
+	onlyFirst := func() bool {
+		row, err := model.GetConversationExportJobByJobID(job.JobId)
+		return err == nil && strings.Contains(row.Progress, "shard-1.gz [slow]")
+	}
+	require.Eventually(t, func() bool {
+		var n int64
+		return model.LOG_DB.Model(&model.ConversationS3UploadLog{}).Where("bucket = ? AND status = ?", "fast", "succeeded").Count(&n).Error == nil && n == 5 && onlyFirst()
+	}, 5*time.Second, 10*time.Millisecond)
+	s.Bucket = "new-bucket"
+	s.UploadConcurrency = 3
+	save(s)
+	require.ElementsMatch(t, []string{"shard-2.gz", "shard-3.gz"}, []string{next(), next()})
+	s.UploadConcurrency = 1
+	save(s)
+	close(release["shard-2.gz"])
+	close(release["shard-3.gz"])
+	require.Eventually(t, onlyFirst, 5*time.Second, 10*time.Millisecond)
+	close(release["shard-1.gz"])
+	for _, name := range []string{"shard-4.gz", "shard-5.gz"} {
+		require.Equal(t, name, next())
+		close(release[name])
+	}
+	require.NoError(t, <-done)
+	var rows []*model.ConversationS3UploadLog
+	require.NoError(t, model.LOG_DB.Find(&rows).Error)
+	require.Len(t, rows, 10)
+	for _, row := range rows {
+		assert.Equal(t, "succeeded", row.Status)
+		assert.Contains(t, []string{"fast", "slow"}, row.Bucket)
 	}
 }
 
@@ -502,7 +602,7 @@ func TestConversationS3FanoutRotationFailureDoesNotBlockHealthyDestination(t *te
 		AdditionalTargets: []conversation_log_setting.S3TargetSetting{
 			{Enabled: true, Endpoint: server.URL, Region: "test", Bucket: "secondary", AccessKey: "ak", SecretKey: "sk"},
 		},
-	})
+	}, func() int { return 1 })
 	require.NoError(t, err)
 	defer uploader.CancelAndWait()
 	require.NoError(t, uploader.SubmitShard(context.Background(), TopManifestShard{Index: 1, File: "shard.gz"}))

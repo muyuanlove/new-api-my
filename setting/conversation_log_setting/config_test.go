@@ -1,6 +1,8 @@
 package conversation_log_setting
 
 import (
+	"os"
+	"strings"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
@@ -252,4 +254,100 @@ func TestS3SettingsValidationAndLegacySnapshots(t *testing.T) {
 	assert.Equal(t, "replica", snapshot.AdditionalTargets[0].Bucket)
 	snapshot.Enabled = false
 	assert.Empty(t, snapshot.Destinations(), "master disables every destination")
+}
+
+func TestS3ProxyValidationAndPersistence(t *testing.T) {
+	t.Chdir(t.TempDir())
+	original := S3ProxySetting{URL: "socks5://127.0.0.1:1080", Username: "fixture", Password: "synthetic %/+@:"}
+	for _, tc := range []struct {
+		name, url string
+		valid     bool
+	}{
+		{"socks", original.URL, true}, {"tls", "https://proxy.example.invalid:8443", true},
+		{"ipv6", "http://[::1]:8080", true}, {"inline credentials", "http://fixture:synthetic@proxy.invalid:8080", false},
+		{"ambiguous host", "http://proxy.invalid:80:81", false}, {"missing port", "http://proxy.invalid", false}, {"unknown type", "ftp://proxy.invalid:21", false},
+		{"bad port", "http://proxy.invalid:65536", false}, {"path", "socks5://proxy.invalid:1080/endpoint", false},
+		{"query", "http://proxy.invalid:8080/?token=no", false}, {"fragment", "https://proxy.invalid:443#hidden", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := original
+			p.URL = tc.url
+			err := p.Validate("https://s3.invalid")
+			if tc.valid {
+				require.NoError(t, err)
+			} else {
+				require.Error(t, err)
+				assert.NotContains(t, err.Error(), "synthetic")
+			}
+		})
+	}
+	require.ErrorContains(t, original.Validate("http://s3.invalid"), "HTTPS")
+	for _, p := range []S3ProxySetting{
+		{Username: "fixture", Password: "missing address"}, {URL: original.URL, Password: "no user"},
+		{URL: original.URL, Username: "no-password"}, {URL: original.URL, Username: "user:invalid", Password: "fixture"},
+		{URL: original.URL, Username: "fixture", Password: strings.Repeat("x", 256)},
+	} {
+		require.Error(t, p.Validate("https://s3.invalid"))
+	}
+	for _, source := range []string{"env", "file"} {
+		t.Run(source, func(t *testing.T) {
+			t.Setenv("CRYPTO_SECRET", "")
+			if source == "env" {
+				t.Setenv("CRYPTO_SECRET", "fixture-stable-crypto-key")
+			}
+			s := S3Setting{Proxy: original, AdditionalTargets: []S3TargetSetting{{Bucket: "extra", Proxy: original}}}
+			require.NoError(t, s.ResolveProxyPasswords(S3Setting{}, true))
+			require.NoError(t, s.ValidateStoredProxies())
+			raw, err := common.Marshal(s)
+			require.NoError(t, err)
+			assert.NotContains(t, string(raw), original.Password)
+			var restored S3Setting
+			require.NoError(t, common.Unmarshal(raw, &restored))
+			if source == "file" {
+				info, err := os.Stat(".s3-proxy.key")
+				require.NoError(t, err)
+				assert.Equal(t, os.FileMode(0600), info.Mode().Perm())
+			}
+			resolved, err := restored.Proxy.TransportURL("https://s3.invalid")
+			require.NoError(t, err)
+			value, ok := resolved.User.Password()
+			require.True(t, ok)
+			assert.Equal(t, original.Password, value)
+			var draft S3Setting
+			require.NoError(t, common.Unmarshal(raw, &draft))
+			draft.RedactProxyPasswords()
+			require.NotEmpty(t, draft.Proxy.PasswordRef)
+			require.Empty(t, draft.Proxy.SealedPassword)
+			require.NotEqual(t, draft.Proxy.PasswordRef, draft.AdditionalTargets[0].Proxy.PasswordRef)
+			changed := draft
+			changed.Proxy.URL = "socks5://other.invalid:1080"
+			require.Error(t, changed.ResolveProxyPasswords(restored, false))
+			changed = draft
+			changed.Proxy.Username = "someone-else"
+			require.Error(t, changed.ResolveProxyPasswords(restored, true))
+			changed = draft
+			changed.Proxy.PasswordRef = "stale"
+			require.Error(t, changed.ResolveProxyPasswords(restored, true))
+			require.NoError(t, draft.ResolveProxyPasswords(restored, true))
+			assert.Equal(t, restored, draft)
+			// An options refresh must not accidentally merge an old proxy into a new row.
+			require.NoError(t, common.UnmarshalJsonStr(`{"proxy":{},"additional_targets":[{"bucket":"replacement"}]}`, &draft))
+			assert.Empty(t, draft.Proxy)
+			assert.Empty(t, draft.AdditionalTargets[0].Proxy)
+			copied := restored.Proxy
+			copied.URL = "socks5://other.invalid:1080"
+			_, err = copied.TransportURL("https://s3.invalid")
+			require.Error(t, err)
+			if source == "env" {
+				t.Setenv("CRYPTO_SECRET", "different-test-key")
+			} else {
+				require.NoError(t, os.Remove(".s3-proxy.key"))
+			}
+			_, err = restored.Proxy.TransportURL("https://s3.invalid")
+			require.Error(t, err, "lost or rotated key must not downgrade to anonymous or direct access")
+			if source == "file" {
+				assert.NoFileExists(t, ".s3-proxy.key")
+			}
+		})
+	}
 }

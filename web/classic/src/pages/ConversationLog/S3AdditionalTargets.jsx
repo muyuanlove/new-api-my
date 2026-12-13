@@ -30,7 +30,8 @@ import {
 } from '@douyinfe/semi-ui';
 import { useTranslation } from 'react-i18next';
 import { API } from '../../helpers';
-import { singleS3Target } from './s3Settings';
+import { proxyIssue, singleS3Target } from './s3Settings';
+import S3ProxyFields from './S3ProxyFields';
 
 const MAX_ADDITIONAL_TARGETS = 7;
 
@@ -104,7 +105,10 @@ function S3Target(props) {
           htmlType='button'
           loading={testing === props.target}
           disabled={
-            props.disabled || !props.s3.enabled || !props.target.enabled
+            props.disabled ||
+            !props.s3.enabled ||
+            !props.target.enabled ||
+            Boolean(proxyIssue(props.target))
           }
           onClick={testConnection}
         >
@@ -169,6 +173,12 @@ function S3Target(props) {
           />
         </div>
       </div>
+      <S3ProxyFields
+        s3={props.s3}
+        target={props.target}
+        disabled={props.disabled}
+        onChange={(proxy) => props.onUpdate('proxy', proxy)}
+      />
       {result?.target === props.target && props.s3.enabled && (
         <div role='status' className='mt-3'>
           {result.message}
@@ -188,7 +198,7 @@ export default function S3AdditionalTargets(props) {
       </Typography.Title>
       <Typography.Paragraph>
         {t(
-          'Configure up to 7 additional targets (8 total). Upload concurrency and local cleanup are shared.',
+          'Configure up to 7 additional targets (8 total). Running jobs on this instance use the new concurrency limit within about 1 second of saving. Lowering it does not cancel uploads in progress. Targets, credentials and cleanup settings stay fixed for each job.',
         )}
       </Typography.Paragraph>
       <Typography.Paragraph>

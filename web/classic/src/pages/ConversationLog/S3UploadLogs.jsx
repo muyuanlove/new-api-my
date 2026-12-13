@@ -30,6 +30,7 @@ import {
   Typography,
 } from '@douyinfe/semi-ui';
 import { IconCopy, IconRefresh } from '@douyinfe/semi-icons';
+import { formatBytes } from './s3Settings';
 import { useTranslation } from 'react-i18next';
 import {
   API,
@@ -40,18 +41,6 @@ import {
 } from '../../helpers';
 
 const { Text, Title } = Typography;
-
-function formatBytes(bytes) {
-  if (!bytes || bytes <= 0) return '0 B';
-  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
-  let value = Number(bytes);
-  let idx = 0;
-  while (value >= 1024 && idx < units.length - 1) {
-    value /= 1024;
-    idx += 1;
-  }
-  return `${value.toFixed(value >= 100 || idx === 0 ? 0 : 2)} ${units[idx]}`;
-}
 
 function formatTimestamp(ts) {
   if (!ts || ts <= 0) return '-';

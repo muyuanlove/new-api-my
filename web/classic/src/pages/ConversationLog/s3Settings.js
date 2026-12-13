@@ -23,6 +23,8 @@ export function mergeS3FormValues(s3, formS3 = {}) {
   return {
     ...s3,
     ...formS3,
+    // Proxy inputs and extra targets are controlled outside Semi Form.
+    proxy: s3.proxy,
     additional_targets: s3.additional_targets || [],
   };
 }
@@ -37,10 +39,63 @@ export function singleS3Target(s3, target = s3) {
     bucket: target.bucket,
     access_key: target.access_key,
     secret_key: target.secret_key,
+    proxy: target.proxy && {
+      url: target.proxy.url,
+      username: target.proxy.username,
+      password: target.proxy.password,
+      password_ref: target.proxy.password_ref,
+    },
     prefix: target.prefix,
     rotation_enabled: Boolean(target.rotation_enabled),
     rotation_max_objects: target.rotation_max_objects,
     upload_concurrency: s3.upload_concurrency,
     delete_local_after_upload: s3.delete_local_after_upload,
   };
+}
+
+export function formatBytes(bytes) {
+  if (!bytes || bytes <= 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let value = Number(bytes);
+  let idx = 0;
+  while (value >= 1024 && idx < units.length - 1) {
+    value /= 1024;
+    idx += 1;
+  }
+  return `${value.toFixed(value >= 100 || idx === 0 ? 0 : 2)} ${units[idx]}`;
+}
+
+export function proxyIssue(target) {
+  const proxy = target.proxy || {};
+  const raw = proxy.url?.trim() || '';
+  const user = proxy.username || '';
+  const password = proxy.password || '';
+  const hasPassword = Boolean(password || proxy.password_ref);
+  if (!raw) return user || hasPassword ? 'credentials' : '';
+  try {
+    const url = new URL(raw);
+    if (
+      !/^(?:https?|socks5):\/\/[^\s/@?#]+:[0-9]+\/?$/i.test(raw) ||
+      !url.hostname ||
+      url.username ||
+      url.password ||
+      (url.port && Number(url.port) === 0)
+    )
+      return 'address';
+  } catch {
+    return 'address';
+  }
+  if (
+    (user || hasPassword) &&
+    (!user.trim() ||
+      user.includes(':') ||
+      !hasPassword ||
+      new TextEncoder().encode(user).length > 255 ||
+      new TextEncoder().encode(password).length > 255)
+  )
+    return 'credentials';
+  const endpoint = target.endpoint?.trim() || '';
+  if (endpoint.includes('://') && !/^https:\/\//i.test(endpoint))
+    return 'https';
+  return '';
 }
