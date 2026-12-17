@@ -4,12 +4,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"net/netip"
+	"os"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/internal/monthdelivery"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/conversation_log_setting"
@@ -853,4 +858,102 @@ func chunkInts(ids []int, batchSize int) [][]int {
 		chunks = append(chunks, ids[start:end])
 	}
 	return chunks
+}
+
+func secureSFTPConsole(c *gin.Context) bool {
+	if len(c.Request.Header.Values("Origin")) != 1 {
+		return false
+	}
+	origin, err := common.NormalizeOrigin(c.GetHeader("Origin"))
+	expected, hostErr := common.NormalizeOrigin("https://" + c.Request.Host)
+	if err != nil || hostErr != nil || origin != expected {
+		return false
+	}
+	if c.Request.TLS != nil {
+		return true
+	}
+	if len(c.Request.Header.Values("X-Forwarded-Proto")) != 1 || !strings.EqualFold(c.GetHeader("X-Forwarded-Proto"), "https") {
+		return false
+	}
+	peer, err := netip.ParseAddrPort(c.Request.RemoteAddr)
+	if err != nil {
+		return false
+	}
+	proxies, _, err := common.ResolveTrustedProxies(os.Getenv("TRUSTED_PROXIES"))
+	if err != nil {
+		return false
+	}
+	for _, raw := range proxies {
+		if network, e := netip.ParsePrefix(raw); e == nil && network.Contains(peer.Addr().Unmap()) {
+			return true
+		}
+		if ip, e := netip.ParseAddr(raw); e == nil && ip.Unmap() == peer.Addr().Unmap() {
+			return true
+		}
+	}
+	return false
+}
+
+// UpdateSFTPConnection changes only the connection, not permission to deliver.
+// Request bodies and storage/SSH errors must never be copied into an audit event.
+func UpdateSFTPConnection(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+	identity, ok := middleware.GetSessionAuthIdentity(c)
+	fail := func(status int, code string) {
+		common.SysLog(common.LogText("SFTP connection update refused: actor=%d reason=%s", identity.UserID, code))
+		c.JSON(status, gin.H{"success": false, "code": code})
+	}
+	if !ok || !common.IsMasterNode {
+		fail(http.StatusForbidden, "SFTP_ROOT_REQUIRED")
+		return
+	}
+	if !secureSFTPConsole(c) ||
+		(c.GetHeader("Sec-Fetch-Site") != "" && c.GetHeader("Sec-Fetch-Site") != "same-origin") ||
+		c.ContentType() != "application/json" || c.GetHeader("X-SFTP-Action") != "save" {
+		fail(http.StatusForbidden, "SFTP_ORIGIN")
+		return
+	}
+	session, _, err := service.ValidateLoginSession(identity)
+	now := common.GetTimestamp()
+	if err != nil || session == nil || session.CreatedAt > now || now-session.CreatedAt > 900 {
+		fail(http.StatusForbidden, "SFTP_LOGIN")
+		return
+	}
+	raw, err := io.ReadAll(http.MaxBytesReader(c.Writer, c.Request.Body, 32<<10))
+	defer clear(raw)
+	if err != nil {
+		fail(http.StatusBadRequest, "SFTP_INVALID")
+		return
+	}
+	fields, err := common.DecodeUniqueJSON(raw)
+	obj, valid := fields.(map[string]any)
+	if err != nil || !valid || len(obj) != 8 {
+		fail(http.StatusBadRequest, "SFTP_INVALID")
+		return
+	}
+	for _, k := range []string{"host", "username", "password", "port", "protocol", "directory", "provider_code", "revision"} {
+		if obj[k] == nil {
+			fail(http.StatusBadRequest, "SFTP_INVALID")
+			return
+		}
+	}
+	var update monthdelivery.ConnectionUpdate
+	if common.Unmarshal(raw, &update) != nil {
+		fail(http.StatusBadRequest, "SFTP_INVALID")
+		return
+	}
+	view, err := service.SaveSFTPConnection(update)
+	switch {
+	case errors.Is(err, monthdelivery.ErrStaleConnection):
+		fail(http.StatusConflict, "SFTP_STALE")
+	case errors.Is(err, service.ErrRecipientPolicy):
+		fail(http.StatusConflict, "SFTP_POLICY")
+	case errors.Is(err, monthdelivery.ErrConnection):
+		fail(http.StatusBadRequest, "SFTP_INVALID")
+	case err != nil:
+		fail(http.StatusInternalServerError, "SFTP_STORAGE")
+	default:
+		common.SysLog(common.LogText("SFTP connection saved: actor=%d", identity.UserID))
+		common.ApiSuccess(c, view)
+	}
 }

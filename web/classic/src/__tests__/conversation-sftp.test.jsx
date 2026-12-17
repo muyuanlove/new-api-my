@@ -19,7 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 
 import React from 'react';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { afterEach, expect, test } from 'vitest';
+import { afterEach, expect, test, vi } from 'vitest';
 import './companion-semi-test-setup';
 import { api } from '@/lib/http-client';
 import SFTPDelivery from '../pages/ConversationLog/SFTPDelivery';
@@ -27,6 +27,7 @@ import SFTPDelivery from '../pages/ConversationLog/SFTPDelivery';
 const adapter = api.defaults.adapter;
 afterEach(() => {
   api.defaults.adapter = adapter;
+  vi.unstubAllGlobals();
 });
 
 function reply(config, data) {
@@ -122,4 +123,102 @@ test('backfill keeps both dates; failed refresh preserves returned package and r
   );
   expect(screen.getByText('batch_00007.tar.gz')).toBeTruthy();
   expect(screen.queryByText('untrusted remote error')).toBeNull();
+});
+
+const connection = {
+  host: 'files.example.org',
+  username: 'demo',
+  password_saved: true,
+  port: 22,
+  protocol: 'SFTP',
+  directory: '/upload',
+  provider_code: 'month',
+  revision: 'a',
+};
+function tls() {
+  vi.stubGlobal('location', new URL('https://console.example.org/'));
+}
+test('seven connection fields save only connection data and discard the password after success', async () => {
+  tls();
+  let saved = connection;
+  let body;
+  api.defaults.adapter = async (config) => {
+    if (config.method === 'put') {
+      body = JSON.parse(config.data);
+      saved = { ...connection, username: body.username, revision: 'b' };
+      return { ...reply(config, {}), data: { success: true, data: saved } };
+    }
+    return reply(config, { can_edit: true, connection: saved, mode: 'off' });
+  };
+  render(<SFTPDelivery active />);
+  const user = await screen.findByLabelText('Username');
+  const pw = screen.getByLabelText('Password');
+  expect(pw.value).toBe('');
+  expect(pw.type).toBe('password');
+  expect(screen.getByLabelText('Server address').value).toBe(connection.host);
+  for (const label of ['22', 'SFTP', '/upload', 'month'])
+    expect(screen.getByText(label)).toBeTruthy();
+  const save = screen.getByRole('button', { name: 'Save SFTP settings' });
+  fireEvent.change(pw, { target: { value: 'temporary' } });
+  fireEvent.change(user, { target: { value: 'newuser' } });
+  expect(pw.value).toBe('');
+  expect(save.disabled).toBe(true);
+  fireEvent.change(pw, { target: { value: 'test-only' } });
+  fireEvent.click(save);
+  expect(await screen.findByText('SFTP connection saved.')).toBeTruthy();
+  expect(body).toEqual({
+    host: connection.host,
+    username: 'newuser',
+    password: 'test-only',
+    revision: 'a',
+    port: 22,
+    protocol: 'SFTP',
+    directory: '/upload',
+    provider_code: 'month',
+  });
+  expect(pw.value).toBe('');
+  expect(save.disabled).toBe(true);
+});
+test('failed save clears the secret without echoing errors or losing the address', async () => {
+  tls();
+  api.defaults.adapter = async (config) => {
+    if (config.method === 'put') throw new Error('confidential');
+    return reply(config, { can_edit: true, connection, mode: 'queue' });
+  };
+  render(<SFTPDelivery active />);
+  const pw = await screen.findByLabelText('Password');
+  fireEvent.change(pw, { target: { value: 'dummy' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Save SFTP settings' }));
+  expect(await screen.findByText('Could not save SFTP settings.')).toBeTruthy();
+  expect(screen.queryByText('confidential')).toBeNull();
+  expect(pw.value).toBe('');
+  expect(screen.getByLabelText('Username').value).toBe('demo');
+});
+test('no secrets on HTTP and no stale edits after background refresh', async () => {
+  let rev = 'a';
+  api.defaults.adapter = async (config) =>
+    reply(config, {
+      mode: 'off',
+      can_edit: true,
+      connection: { ...connection, revision: rev },
+    });
+  const view = render(<SFTPDelivery active />);
+  expect((await screen.findByLabelText('Password')).disabled).toBe(true);
+  view.unmount();
+  tls();
+  render(<SFTPDelivery active />);
+  fireEvent.change(await screen.findByLabelText('Username'), {
+    target: { value: 'unsaved' },
+  });
+  rev = 'b';
+  fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+  expect(
+    await screen.findByText(
+      'Settings changed. Reload this page before saving.',
+    ),
+  ).toBeTruthy();
+  expect(screen.getByLabelText('Username').value).toBe('unsaved');
+  expect(
+    screen.getByRole('button', { name: 'Save SFTP settings' }).disabled,
+  ).toBe(true);
 });

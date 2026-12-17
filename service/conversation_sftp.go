@@ -17,6 +17,7 @@ import (
 
 var deliveryConfig atomic.Pointer[monthdelivery.Config]
 var deliveryState atomic.Value
+var deliveryReload = make(chan struct{}, 1)
 
 // This path is independent of S3 admission and export. The normal channel,
 // global capture and disk/capacity gates still apply in recordConversationLog.
@@ -49,14 +50,25 @@ func attachConversationSFTP(log *model.ConversationLog, s relaycommon.Conversati
 
 type ConversationSFTPStatus struct {
 	model.SFTPOverview
-	Mode     string `json:"mode"`
-	State    string `json:"state"`
-	Channels int    `json:"channels"`
+	Connection *monthdelivery.ConnectionView `json:"connection,omitempty"`
+	CanEdit    bool                          `json:"can_edit"`
+	Mode       string                        `json:"mode"`
+	State      string                        `json:"state"`
+	Channels   int                           `json:"channels"`
 }
 
 func GetConversationSFTPStatus(ctx context.Context) (ConversationSFTPStatus, error) {
 	data := ConversationSFTPStatus{Mode: "off"}
 	data.State, _ = deliveryState.Load().(string)
+	if view, err := monthdelivery.ConnectionStatus(); err == nil {
+		if !view.Saved {
+			if recipient, e := monthdelivery.OperatorRecipient(os.Getenv("CONVERSATION_SFTP_CONFIG")); e == nil {
+				view.Connection = recipient
+			}
+		}
+		data.Connection = &view
+		data.CanEdit = common.IsMasterNode
+	}
 	scope := ""
 	if cfg := deliveryConfig.Load(); cfg != nil {
 		data.Mode = cfg.Mode
@@ -69,6 +81,29 @@ func GetConversationSFTPStatus(ctx context.Context) (ConversationSFTPStatus, err
 	return data, err
 }
 
+func SaveSFTPConnection(u monthdelivery.ConnectionUpdate) (monthdelivery.ConnectionView, error) {
+	if !common.IsMasterNode {
+		return monthdelivery.ConnectionView{}, monthdelivery.ErrConnection
+	}
+	recipient, err := monthdelivery.OperatorRecipient(os.Getenv("CONVERSATION_SFTP_CONFIG"))
+	if err != nil {
+		return monthdelivery.ConnectionView{}, err
+	}
+	if (recipient.Host != "" && recipient.Host != strings.TrimSpace(u.Host)) || (recipient.Username != "" && recipient.Username != strings.TrimSpace(u.Username)) {
+		return monthdelivery.ConnectionView{}, ErrRecipientPolicy
+	}
+	view, err := monthdelivery.SaveConnection(u)
+	if err == nil {
+		select {
+		case deliveryReload <- struct{}{}:
+		default:
+		}
+	}
+	return view, err
+}
+
+var ErrRecipientPolicy = errors.New("SFTP recipient restricted by operator policy")
+
 func StartConversationSFTP(ctx context.Context, drain <-chan struct{}) <-chan struct{} {
 	done := make(chan struct{})
 	filename := os.Getenv("CONVERSATION_SFTP_CONFIG")
@@ -76,22 +111,41 @@ func StartConversationSFTP(ctx context.Context, drain <-chan struct{}) <-chan st
 		close(done)
 		return done
 	}
-	cfg, err := monthdelivery.LoadConfig(filename)
-	if err != nil {
-		deliveryState.Store("configuration")
-		common.SysError(common.LogText("SFTP delivery disabled: invalid operator configuration"))
-		close(done)
-		return done
-	}
-	deliveryConfig.Store(&cfg)
-	if !common.IsMasterNode || cfg.Mode == "queue" {
+	load := func() *monthdelivery.Config {
+		cfg, err := monthdelivery.LoadConfig(filename)
+		if err != nil {
+			deliveryConfig.Store(nil)
+			deliveryState.Store("configuration")
+			common.SysError(common.LogText("SFTP delivery disabled: invalid operator configuration"))
+			return nil
+		}
+		deliveryConfig.Store(&cfg)
 		deliveryState.Store("queue")
-		close(done)
-		return done
+		return &cfg
 	}
+	first := load()
 	go func() {
 		defer close(done)
-		runSFTPDelivery(ctx, cfg, drain)
+		for cfg := first; ctx.Err() == nil; cfg = load() {
+			if cfg != nil && common.IsMasterNode && cfg.Mode != "queue" {
+				runSFTPDelivery(ctx, *cfg, drain)
+			} else {
+				select {
+				case <-ctx.Done():
+					return
+				case <-drain:
+					return
+				case <-deliveryReload:
+				}
+			}
+			select {
+			case <-drain:
+				return
+			case <-ctx.Done():
+				return
+			default:
+			}
+		}
 	}()
 	return done
 }
@@ -231,6 +285,8 @@ func runSFTPDelivery(ctx context.Context, cfg monthdelivery.Config, drain <-chan
 	defer closeRemote()
 	for ctx.Err() == nil {
 		select {
+		case <-deliveryReload:
+			return
 		case <-drain:
 			return
 		default:
@@ -275,6 +331,9 @@ func runSFTPDelivery(ctx context.Context, cfg monthdelivery.Config, drain <-chan
 				state = "unconfirmed"
 			default:
 				select {
+				case <-deliveryReload:
+					a.Remove()
+					return
 				case <-drain:
 					a.Remove()
 					return
@@ -307,6 +366,8 @@ func runSFTPDelivery(ctx context.Context, cfg monthdelivery.Config, drain <-chan
 		deliveryState.Store(state)
 		select {
 		case <-ctx.Done():
+			return
+		case <-deliveryReload:
 			return
 		case <-drain:
 			return

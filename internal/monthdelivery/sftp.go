@@ -29,9 +29,10 @@ type Policy struct {
 	Models   []string `json:"models"`
 }
 
-// Only an operator may configure destinations. There is deliberately no
-// request parameter, option update or public API that changes the recipient.
+// Delivery mode, host pin and authorized channels are operator policy only.
+// A dashboard connection may supply the recipient but never expand this policy.
 type Config struct {
+	dashboard    *storedConnection
 	Mode         string         `json:"mode"`
 	Host         string         `json:"host"`
 	Username     string         `json:"username"`
@@ -49,6 +50,18 @@ func LoadConfig(filename string) (Config, error) {
 	data, err := os.ReadFile(filename)
 	if err != nil || len(data) > 1024*1024 || common.Unmarshal(data, &c) != nil {
 		return Config{}, errors.New("invalid delivery configuration")
+	}
+	stored, _, err := readConnection()
+	if err != nil {
+		return Config{}, err
+	}
+	if stored.Sealed != "" {
+		if (c.Host != "" && c.Host != stored.Host) || (c.Username != "" && c.Username != stored.Username) {
+			return Config{}, ErrConnection
+		}
+		c.Host, c.Username = stored.Host, stored.Username
+		c.dashboard = &stored
+		c.PasswordFile = ""
 	}
 	if c.Mode != "pilot" && c.Mode != "automatic" && c.Mode != "queue" {
 		return Config{}, errors.New("invalid delivery mode")
@@ -69,7 +82,7 @@ func LoadConfig(filename string) (Config, error) {
 	if c.Mode != "queue" {
 		hash, ok := strings.CutPrefix(c.Fingerprint, "SHA256:")
 		key, err := base64.RawStdEncoding.DecodeString(hash)
-		if !ok || err != nil || len(key) != sha256.Size || !filepath.IsAbs(c.PasswordFile) {
+		if !ok || err != nil || len(key) != sha256.Size || (c.dashboard == nil && !filepath.IsAbs(c.PasswordFile)) {
 			return Config{}, errors.New("missing SFTP pin or secret file")
 		}
 	}
@@ -103,8 +116,14 @@ func (c Config) Dial(ctx context.Context) (*Remote, error) {
 	if c.Mode != "automatic" && c.Mode != "pilot" {
 		return nil, errors.New("delivery disabled")
 	}
-	addr := net.JoinHostPort(c.Host, strconv.Itoa(22))
+	addr := net.JoinHostPort(c.Host, strconv.Itoa(SFTPPort))
 	d := net.Dialer{Timeout: 15 * time.Second}
+	if c.dashboard != nil {
+		if c.Host != c.dashboard.Host || c.Username != c.dashboard.Username {
+			return nil, ErrConnection
+		}
+		d.ControlContext = publicSFTPDestination
+	}
 	conn, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return nil, errors.New("SFTP connection failed")
@@ -132,6 +151,9 @@ func (c Config) connect(ctx context.Context, conn net.Conn, addr string) (*Remot
 		},
 		Auth: []ssh.AuthMethod{ssh.PasswordCallback(func() (string, error) {
 			// The SSH handshake verifies the server key before asking for a password.
+			if c.dashboard != nil {
+				return c.dashboard.password()
+			}
 			f, err := os.Open(c.PasswordFile)
 			if err != nil {
 				return "", errors.New("SFTP password file unavailable")
@@ -222,7 +244,7 @@ func (r *Remote) Publish(a *Archive, day, source string, id int64, mark func() e
 	if err := r.conn.SetDeadline(time.Now().Add(transferIdleLimit)); err != nil {
 		return err
 	}
-	dir := path.Join("/upload", day)
+	dir := path.Join(UploadRoot, day)
 	if err := r.client.Mkdir(dir); err != nil {
 		st, e := r.client.Lstat(dir)
 		if e != nil || !st.IsDir() {
@@ -280,7 +302,7 @@ func (r *Remote) Returns(ctx context.Context, day string) (map[string]bool, erro
 	if err := r.conn.SetDeadline(time.Now().Add(45 * time.Second)); err != nil {
 		return nil, err
 	}
-	files, err := r.client.ReadDirContext(ctx, path.Join("/upload", day))
+	files, err := r.client.ReadDirContext(ctx, path.Join(UploadRoot, day))
 	if err != nil && !os.IsNotExist(err) {
 		return nil, err
 	}

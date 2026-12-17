@@ -117,6 +117,7 @@ func TestConversationManagementOnlyAllowsDashboardSessions(t *testing.T) {
 		{http.MethodPost, "/api/conversation_logs/s3/speed_test"},
 		{http.MethodGet, "/api/conversation_logs/daily_stats"},
 		{http.MethodGet, "/api/conversation_logs/sftp"},
+		{http.MethodPut, "/api/conversation_logs/sftp/connection"},
 	} {
 		t.Run(route.path, func(t *testing.T) {
 			rule, ok := middleware.AccessTokenRouteRule(route.method + " " + route.path)
@@ -136,7 +137,12 @@ func TestConversationManagementOnlyAllowsDashboardSessions(t *testing.T) {
 }
 
 func TestConversationDailyStatsDashboardAccess(t *testing.T) {
+	t.Chdir(t.TempDir())
+	t.Setenv("CONVERSATION_SFTP_CONFIG", "")
+	t.Setenv("TRUSTED_PROXIES", "none")
+	t.Setenv("CRYPTO_SECRET", "")
 	setupRelayRouterTestDB(t)
+	common.IsMasterNode = true
 	configured, secret := common.ConversationLogStoreConfigured, common.SessionSecret
 	t.Cleanup(func() {
 		common.ConversationLogStoreConfigured, common.SessionSecret = configured, secret
@@ -173,7 +179,48 @@ func TestConversationDailyStatsDashboardAccess(t *testing.T) {
 			sftpResp := httptest.NewRecorder()
 			engine.ServeHTTP(sftpResp, sftpReq)
 			require.Equal(t, tc.want, sftpResp.Code)
+			const payload = `{"host":"files.example.org","port":22,"protocol":"SFTP","username":"demo","password":"unit-only-value","directory":"/upload","provider_code":"month","revision":"initial"}`
+			put := func(url, origin, body string) *httptest.ResponseRecorder {
+				r := httptest.NewRequest(http.MethodPut, url+"/api/conversation_logs/sftp/connection", strings.NewReader(body))
+				r.Header.Set("Authorization", "Bearer "+bundle.AccessToken)
+				r.Header.Set("Origin", origin)
+				r.Header.Set("Content-Type", "application/json")
+				r.Header.Set("X-SFTP-Action", "save")
+				r.Header.Set("X-Forwarded-Proto", "https")
+				rec := httptest.NewRecorder()
+				engine.ServeHTTP(rec, r)
+				assert.NotContains(t, rec.Body.String(), "unit-only-value")
+				assert.NotContains(t, rec.Body.String(), "sealed")
+				return rec
+			}
+			const endpoint = "https://console.example.org"
+			if tc.want != http.StatusOK {
+				require.Equal(t, tc.want, put(endpoint, endpoint, payload).Code)
+			}
 			if tc.want == http.StatusOK {
+				common.IsMasterNode = false
+				require.Equal(t, http.StatusForbidden, put(endpoint, endpoint, payload).Code)
+				common.IsMasterNode = true
+				require.Equal(t, http.StatusForbidden, put(endpoint, "https://other.example.org", payload).Code)
+				require.Equal(t, http.StatusForbidden, put("http://console.example.org", endpoint, payload).Code)
+				t.Setenv("TRUSTED_PROXIES", "192.0.2.0/24")
+				require.Equal(t, http.StatusBadRequest, put("http://console.example.org", endpoint, strings.Replace(payload, "month", "other", 1)).Code)
+				require.Equal(t, http.StatusBadRequest, put(endpoint, endpoint, strings.Replace(payload, "month", "other", 1)).Code)
+				saved := put(endpoint, endpoint, payload)
+				require.Equal(t, http.StatusOK, saved.Code, saved.Body.String())
+				assert.Contains(t, saved.Body.String(), `"password_saved":true`)
+				assert.Equal(t, "no-store", saved.Header().Get("Cache-Control"))
+				require.Equal(t, http.StatusConflict, put(endpoint, endpoint, payload).Code)
+				read := httptest.NewRecorder()
+				engine.ServeHTTP(read, sftpReq.Clone(t.Context()))
+				require.Equal(t, http.StatusOK, read.Code)
+				assert.Contains(t, read.Body.String(), `"host":"files.example.org"`)
+				assert.NotContains(t, read.Body.String(), "unit-only-value")
+				assert.NotContains(t, read.Body.String(), "sealed")
+				require.NoError(t, model.DB.Model(&model.UserSession{}).Where("user_id = ?", user.Id).Update("created_at", now-901).Error)
+				expired := put(endpoint, endpoint, payload)
+				require.Equal(t, http.StatusForbidden, expired.Code)
+				assert.Contains(t, expired.Body.String(), "SFTP_LOGIN")
 				assert.Equal(t, "no-store", sftpResp.Header().Get("Cache-Control"))
 				assert.Contains(t, sftpResp.Body.String(), `"mode":"off"`)
 				assert.NotContains(t, sftpResp.Body.String(), "private-")

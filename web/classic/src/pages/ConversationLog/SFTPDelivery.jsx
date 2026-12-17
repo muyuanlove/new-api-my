@@ -18,11 +18,19 @@ For commercial licensing, please contact support@quantumnous.com
 */
 
 import React from 'react';
-import { Banner, Button, Card, Tag, Typography } from '@douyinfe/semi-ui';
+import {
+  Banner,
+  Button,
+  Card,
+  Input,
+  Tag,
+  Typography,
+} from '@douyinfe/semi-ui';
 import { IconRefresh } from '@douyinfe/semi-icons';
 import { useTranslation } from 'react-i18next';
 import { toIntlLocale } from '@/i18n/languages';
 import { formatNumber } from '@/lib/format';
+import { API } from '../../helpers';
 import CardTable from '../../components/common/ui/CardTable';
 import { formatBytes } from './s3Settings';
 import useDeliveryReport from './useDeliveryReport';
@@ -72,10 +80,160 @@ const labels = {
   oversize: 'Single request over 100 MiB',
 };
 
+function SFTPConnection({ current, editable, onSaved }) {
+  const { t } = useTranslation();
+  const id = React.useId();
+  const [draft, setDraft] = React.useState(null);
+  const [busy, setBusy] = React.useState(false);
+  const [notice, setNotice] = React.useState('');
+  const values = draft || { ...current, password: '' };
+  const changed =
+    values.host.trim() !== current.host ||
+    values.username.trim() !== current.username;
+  const stale = values.revision !== current.revision;
+  const secure = window.location.protocol === 'https:';
+  const disabled = busy || !editable || !secure;
+  const issue = {
+    SFTP_LOGIN: t('Sign in again before saving SFTP settings.'),
+    SFTP_POLICY: t('The server policy restricts the SFTP address or username.'),
+    SFTP_STALE: t('Settings changed. Reload this page before saving.'),
+    SFTP_INVALID: t('Check the server address, username and password.'),
+    SFTP_ORIGIN: t('Use the HTTPS console to save credentials.'),
+  };
+  const edit = (key, value) => {
+    setNotice('');
+    setDraft({ ...values, password: '', [key]: value });
+  };
+  const save = async () => {
+    if (disabled || stale || !draft) return;
+    setBusy(true);
+    setNotice('');
+    try {
+      const {
+        host,
+        username,
+        password,
+        revision,
+        port,
+        protocol,
+        directory,
+        provider_code,
+      } = values;
+      const { data } = await API.put(
+        '/api/conversation_logs/sftp/connection',
+        {
+          host: host.trim(),
+          username: username.trim(),
+          password,
+          revision,
+          port,
+          protocol,
+          directory,
+          provider_code,
+        },
+        { headers: { 'X-SFTP-Action': 'save' }, skipErrorHandler: true },
+      );
+      if (!data?.success || !data.data?.revision) throw new Error();
+      setDraft(null);
+      onSaved(data.data);
+      setNotice('saved');
+    } catch (error) {
+      const code = error.response?.data?.code;
+      setNotice(Object.hasOwn(issue, code) ? code : 'failed');
+      setDraft((prev) => (prev ? { ...prev, password: '' } : null));
+    } finally {
+      setBusy(false);
+    }
+  };
+  let warning = '';
+  if (!secure) warning = issue.SFTP_ORIGIN;
+  else if (!editable) warning = t('Edit SFTP settings on the primary server.');
+  else if (stale) warning = issue.SFTP_STALE;
+  else if (notice && notice !== 'saved')
+    warning = issue[notice] || t('Could not save SFTP settings.');
+  const valid =
+    values.host.trim() &&
+    values.username.trim() &&
+    values.password &&
+    !/[\s/:@]/.test(values.host.trim()) &&
+    /^[a-zA-Z0-9_][a-zA-Z0-9_.@-]{0,127}$/.test(values.username.trim());
+  return (
+    <Card className='!rounded-2xl min-w-0' bodyStyle={{ padding: 16 }}>
+      <section aria-label={t('SFTP connection')} className='space-y-3'>
+        {[
+          ['host', t('Server address')],
+          ['port', t('Port')],
+          ['protocol', t('Protocol')],
+          ['username', t('Username')],
+          ['password', t('Password')],
+          ['directory', t('Writable directory')],
+          ['provider_code', t('Data archive code')],
+        ].map(([key, title]) => {
+          const field = id + '-' + key;
+          const password = key === 'password';
+          const fixed = !['host', 'username', 'password'].includes(key);
+          return (
+            <div
+              key={key}
+              className='grid min-w-0 gap-1 sm:grid-cols-[minmax(9rem,12rem)_minmax(0,1fr)] sm:items-center sm:gap-4'
+            >
+              {fixed ? (
+                <>
+                  <Text type='secondary'>{title}</Text>
+                  <Text strong>{values[key]}</Text>
+                </>
+              ) : (
+                <>
+                  <label htmlFor={field}>{title}</label>
+                  <Input
+                    id={field}
+                    disabled={disabled}
+                    autoComplete={password ? 'new-password' : 'off'}
+                    mode={password ? 'password' : undefined}
+                    maxLength={password ? 4096 : 253}
+                    placeholder={
+                      password && current.password_saved && !changed
+                        ? t('Saved. Enter a new password to replace it')
+                        : ''
+                    }
+                    value={values[key]}
+                    onChange={(v) => edit(key, v)}
+                  />
+                </>
+              )}
+            </div>
+          );
+        })}
+        <div className='flex flex-wrap items-center gap-3'>
+          <Button
+            theme='solid'
+            type='primary'
+            loading={busy}
+            disabled={disabled || stale || !valid}
+            onClick={save}
+          >
+            {t('Save SFTP settings')}
+          </Button>
+          {warning && (
+            <Text role='alert' type='warning'>
+              {warning}
+            </Text>
+          )}
+          {!warning && notice === 'saved' && (
+            <Text role='status' type='success'>
+              {t('SFTP connection saved.')}
+            </Text>
+          )}
+        </div>
+      </section>
+    </Card>
+  );
+}
+
 export default function SFTPDelivery({ active }) {
   const { t, i18n } = useTranslation();
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language);
-  const { stats, loading, failed, refresh } = useDeliveryReport(
+  const { stats, setStats, loading, failed, refresh } = useDeliveryReport(
     active,
     '/api/conversation_logs/sftp',
   );
@@ -163,6 +321,23 @@ export default function SFTPDelivery({ active }) {
       )}
       {stats && (
         <>
+          {active && stats.connection && (
+            <SFTPConnection
+              current={stats.connection}
+              editable={stats.can_edit}
+              onSaved={(connection) => {
+                setStats((prev) => ({ ...prev, connection }));
+                refresh();
+              }}
+            />
+          )}
+          {stats.can_edit === false && !stats.connection && (
+            <Banner
+              type='warning'
+              closeIcon={null}
+              description={t('Could not load SFTP settings.')}
+            />
+          )}
           <Text type='secondary' className='block'>
             {t(
               'Daily deadline: 00:45 Beijing time · Uploaded does not mean accepted.',

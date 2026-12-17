@@ -1663,3 +1663,59 @@ func TestConversationSFTPDeadline(t *testing.T) {
 	assert.Equal(t, "2026-12-18", sftpDirectory("2026-12-17", midnight.Add(45*time.Minute)))
 	assert.Equal(t, "2026-12-18", sftpDirectory("2026-12-10", midnight))
 }
+
+func TestConversationSFTPConnectionReload(t *testing.T) {
+	t.Chdir(t.TempDir())
+	file := filepath.Join(t.TempDir(), "policy.json")
+	t.Setenv("CONVERSATION_SFTP_CONFIG", file)
+	t.Setenv("CRYPTO_SECRET", "")
+	old := deliveryConfig.Swap(nil)
+	master, configured := common.IsMasterNode, common.ConversationLogStoreConfigured
+	common.IsMasterNode, common.ConversationLogStoreConfigured = true, true
+	prior, _ := deliveryState.Load().(string)
+	t.Cleanup(func() {
+		deliveryConfig.Store(old)
+		deliveryState.Store(prior)
+		common.IsMasterNode, common.ConversationLogStoreConfigured = master, configured
+	})
+	const policy = `{"mode":"queue","channels":{"7":{"platform":"openai","models":["gpt-6-sol"]}}}`
+	require.NoError(t, os.WriteFile(file, []byte(policy), 0600))
+	drain := make(chan struct{})
+	done := StartConversationSFTP(t.Context(), drain)
+	defer func() {
+		close(drain)
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("delivery did not drain")
+		}
+	}()
+	require.Nil(t, deliveryConfig.Load())
+	v, err := monthdelivery.ConnectionStatus()
+	require.NoError(t, err)
+	u := monthdelivery.ConnectionUpdate{Connection: v.Connection, Revision: v.Revision, Password: "local-test"}
+	u.Host = "files.example.org"
+	u.Username = "test"
+	first, err := SaveSFTPConnection(u)
+	require.NoError(t, err)
+	require.Eventually(t, func() bool { return deliveryConfig.Load() != nil }, 2*time.Second, 10*time.Millisecond)
+	loaded := deliveryConfig.Load()
+	assert.Equal(t, "queue", loaded.Mode)
+	assert.Equal(t, u.Host, loaded.Host)
+	require.Len(t, loaded.Channels, 1)
+	u.Revision = first.Revision
+	u.Password = "local-rotation"
+	second, err := SaveSFTPConnection(u)
+	require.NoError(t, err)
+	require.Eventually(t, func() bool { return deliveryConfig.Load() != loaded }, 2*time.Second, 10*time.Millisecond)
+	assert.Equal(t, loaded.Scope, deliveryConfig.Load().Scope)
+	u.Revision = second.Revision
+	u.Username = "other"
+	_, err = SaveSFTPConnection(u)
+	require.NoError(t, err)
+	require.Eventually(t, func() bool { return deliveryConfig.Load().Scope != loaded.Scope }, 2*time.Second, 10*time.Millisecond)
+	require.NoError(t, os.WriteFile(file, []byte(strings.Replace(policy, `"mode"`, `"username":"other","mode"`, 1)), 0600))
+	u.Username = "unauthorized"
+	_, err = SaveSFTPConnection(u)
+	require.ErrorIs(t, err, ErrRecipientPolicy)
+}

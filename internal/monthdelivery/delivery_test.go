@@ -384,6 +384,33 @@ func TestDeliveryPinnedSFTP(t *testing.T) {
 	require.NoError(t, err)
 	defer remote.Close()
 	assert.EqualValues(t, 1, authentications.Load())
+	t.Run("dashboard credential after verified host key", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		t.Setenv("CRYPTO_SECRET", rand.Text())
+		u := ConnectionUpdate{Connection: connectionDefaults(), Password: secret, Revision: "initial"}
+		u.Host = "transfer.example.org"
+		u.Username = "test"
+		_, err := SaveConnection(u)
+		require.NoError(t, err)
+		file := filepath.Join(t.TempDir(), "policy.json")
+		policy := Config{Mode: "pilot", Fingerprint: cfg.Fingerprint, Channels: map[int]Policy{1: {Platform: "openai", Models: []string{"gpt-6-sol"}}}}
+		raw, err := common.Marshal(policy)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(file, raw, 0600))
+		active, err := LoadConfig(file)
+		require.NoError(t, err)
+		require.Empty(t, active.PasswordFile)
+		require.Equal(t, u.Host, active.Host)
+		active.Fingerprint = "wrong"
+		_, err = connect(active)
+		require.Error(t, err)
+		assert.EqualValues(t, 1, authentications.Load())
+		active.Fingerprint = cfg.Fingerprint
+		client, err := connect(active)
+		require.NoError(t, err)
+		client.Close()
+		assert.EqualValues(t, 2, authentications.Load())
+	})
 	require.NoError(t, remote.client.Mkdir("/upload"))
 	const day = "2026-12-18"
 	const final = "/upload/" + day + "/batch_00001.tar.gz"
@@ -774,5 +801,80 @@ func TestDeliveryTrajectoryProviderStops(t *testing.T) {
 		c.Response = []byte(strings.Replace(string(c.Response), tc.from, tc.to, 1))
 		_, why := c.Qualify()
 		assert.Equal(t, tc.why, why, tc.to)
+	}
+}
+
+func TestDeliveryConnectionStorage(t *testing.T) {
+	for _, source := range []string{"env", "local"} {
+		t.Run(source, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			t.Setenv("CRYPTO_SECRET", "")
+			if source == "env" {
+				t.Setenv("CRYPTO_SECRET", rand.Text())
+			}
+			v, err := ConnectionStatus()
+			require.NoError(t, err)
+			u := ConnectionUpdate{Connection: v.Connection, Password: rand.Text(), Revision: v.Revision}
+			u.Host = "files.example.org"
+			u.Username = "testing"
+			for _, bad := range []func(*ConnectionUpdate){
+				func(a *ConnectionUpdate) { a.Port = 2222 }, func(a *ConnectionUpdate) { a.Protocol = "FTP" }, func(a *ConnectionUpdate) { a.Provider = "other" }, func(a *ConnectionUpdate) { a.Directory = "/other" }, func(a *ConnectionUpdate) { a.Host = "127.0.0.1" }, func(a *ConnectionUpdate) { a.Host = "sftp://example.org" }, func(a *ConnectionUpdate) { a.Username = "user\nname" }, func(a *ConnectionUpdate) { a.Password = "" }} {
+				wrong := u
+				bad(&wrong)
+				_, err = SaveConnection(wrong)
+				require.ErrorIs(t, err, ErrConnection)
+			}
+			first, err := SaveConnection(u)
+			require.NoError(t, err)
+			require.True(t, first.Saved)
+			raw, err := os.ReadFile(connectionFile)
+			require.NoError(t, err)
+			assert.NotContains(t, string(raw), u.Password)
+			info, err := os.Stat(connectionFile)
+			require.NoError(t, err)
+			assert.Zero(t, info.Mode().Perm()&0077)
+			current, err := ConnectionStatus()
+			require.NoError(t, err)
+			assert.Equal(t, first, current)
+			out, err := common.Marshal(current)
+			require.NoError(t, err)
+			assert.NotContains(t, string(out), u.Password)
+			assert.NotContains(t, string(out), "sealed")
+			stored, _, err := readConnection()
+			require.NoError(t, err)
+			plain, err := stored.password()
+			require.NoError(t, err)
+			require.Equal(t, u.Password, plain)
+			stored.Username = "other"
+			_, err = stored.password()
+			require.Error(t, err)
+			_, err = SaveConnection(u)
+			require.ErrorIs(t, err, ErrStaleConnection)
+			u.Revision = first.Revision
+			u.Password = ""
+			same, err := SaveConnection(u)
+			require.NoError(t, err)
+			assert.Equal(t, first, same)
+			u.Host = "another.example.org"
+			_, err = SaveConnection(u)
+			require.ErrorIs(t, err, ErrConnection)
+			u.Password = rand.Text()
+			second, err := SaveConnection(u)
+			require.NoError(t, err)
+			require.NotEqual(t, first.Revision, second.Revision)
+			if source == "env" {
+				t.Setenv("CRYPTO_SECRET", "different")
+			} else {
+				require.NoError(t, os.Remove(connectionKey))
+			}
+			stored, _, err = readConnection()
+			require.NoError(t, err)
+			_, err = stored.password()
+			assert.ErrorIs(t, err, ErrConnectionStorage)
+		})
+	}
+	require.NoError(t, publicSFTPDestination(t.Context(), "tcp", "192.0.2.1:22", nil))
+	for _, addr := range []string{"127.0.0.1:22", "169.254.169.254:22", "10.0.0.1:22", "[::1]:22", "[::ffff:192.168.1.1]:22", "100.64.0.1:22", "192.0.2.1:23"} {
+		assert.Error(t, publicSFTPDestination(t.Context(), "tcp", addr, nil))
 	}
 }

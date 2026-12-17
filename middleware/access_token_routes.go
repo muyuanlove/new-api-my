@@ -63,6 +63,7 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"GET /api/conversation_logs/summary":                   accessTokenSessionRule,
 	"GET /api/conversation_logs/monitor_stats":             accessTokenSessionRule,
 	"GET /api/conversation_logs/chart_stats":               accessTokenSessionRule,
+	"PUT /api/conversation_logs/sftp/connection":           accessTokenSessionRule,
 	"GET /api/conversation_logs/sftp":                      accessTokenSessionRule,
 	"GET /api/conversation_logs/daily_stats":               accessTokenSessionRule,
 	"GET /api/conversation_logs/partitions":                accessTokenSessionRule,

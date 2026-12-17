@@ -52,3 +52,6 @@ web/classic/dist
 # S3 proxy encryption key (local installations)
 .s3-proxy.key
 .s3-proxy-key-*
+
+# Local SFTP connection and encryption key
+.sftp-connection*

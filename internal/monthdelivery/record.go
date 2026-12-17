@@ -419,6 +419,6 @@ func (c Candidate) Convert() (Record, string) {
 	return Record{Meta: Metadata{RequestID: o.id, SessionID: c.SessionID,
 		RequestTime: time.UnixMilli(c.CompletedAt).In(Beijing).Format(TimeLayout),
 		HTTPStatus:  c.Status, Protocol: proto, RequestMode: mode, ModelName: c.Model,
-		Platform: c.Platform, InputTokens: o.in, OutputTokens: o.out, ProviderCode: "month"},
+		Platform: c.Platform, InputTokens: o.in, OutputTokens: o.out, ProviderCode: ProviderCode},
 		Request: request, Response: response}, ""
 }
