@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -103,6 +104,18 @@ func GetConversationLogChartStats(c *gin.Context) {
 		return
 	}
 	common.ApiSuccess(c, stats)
+}
+
+func GetConversationSFTPStatus(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+	status, err := service.GetConversationSFTPStatus(ctx)
+	if err != nil {
+		common.ApiError(c, errors.New("SFTP delivery status unavailable"))
+		return
+	}
+	common.ApiSuccess(c, status)
 }
 
 func GetConversationLogDailyStats(c *gin.Context) {

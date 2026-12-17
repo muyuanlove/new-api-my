@@ -1,8 +1,10 @@
 package service
 
 import (
+	"compress/gzip"
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,6 +15,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/internal/monthdelivery"
 	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -1277,4 +1280,386 @@ func TestConversationLogCapacityAdmissionDoesNotWaitForDatabase(t *testing.T) {
 	assert.Zero(t, status.StorageBytes)
 	model.InvalidateConversationLogStatsCache()
 	assert.EqualValues(t, 123, waitConversationLogCapacityStatus(t).StorageBytes)
+}
+
+func captureSFTPRequest(t *testing.T, channel int, format types.RelayFormat, upstream, path, request, body string, stream bool, overrides ...func(*relaycommon.RelayInfo)) {
+	t.Helper()
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, path, strings.NewReader(request))
+	c.Request.Header.Set("Content-Type", "application/json")
+	c.Request.Header.Set("X-Session-Id", "session")
+	info := &relaycommon.RelayInfo{UserId: 7, IsStream: stream, RelayFormat: format, RequestURLPath: path,
+		ChannelMeta: &relaycommon.ChannelMeta{ChannelId: channel, UpstreamModelName: upstream, ChannelOtherSettings: dto.ChannelOtherSettings{ConversationLogEnabled: true}}}
+	for _, override := range overrides {
+		override(info)
+	}
+	StartConversationCapture(c, info)
+	require.NotNil(t, info.ConversationCapture)
+	defer ReleaseConversationCapture(c, info)
+	defer common.CleanupBodyStorage(c)
+	relaycommon.SetConversationUpstreamRequest(info, []byte(request))
+	resp := &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}
+	relaycommon.WrapConversationUpstreamResponse(info, resp)
+	_, err := io.Copy(io.Discard, resp.Body)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	RecordConversationLogAfterConsume(c, info, textQuotaSummary{}, &dto.Usage{}, upstream, model.NewLogOther())
+}
+
+const testSFTPFirst = `[{"role":"user","content":"Please review the test plan"},`
+const testSFTPNext = `,{"role":"assistant","content":"It needs an acceptance case."},{"role":"user","content":"Add a boundary test."}]`
+const testSFTPHistory = testSFTPFirst + `{"type":"function_call","call_id":"c1","name":"read","arguments":"{}"},{"type":"function_call_output","call_id":"c1","output":"ok"}` + testSFTPNext
+const testSFTPClaude = testSFTPFirst + `{"role":"assistant","content":[{"type":"tool_use","id":"c1","name":"read","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"c1","content":"ok"}]}` + testSFTPNext
+const testSFTPChat = testSFTPFirst + `{"role":"assistant","tool_calls":[{"id":"c1","type":"function","function":{"name":"read","arguments":"{}"}}]},{"role":"tool","tool_call_id":"c1","content":"ok"}` + testSFTPNext
+const testSFTPGPT = `{"model":"gpt-6-sol","store":false,"include":["reasoning.encrypted_content"],"prompt_cache_key":"cache-demo","input":` + testSFTPHistory + `}`
+const testSFTPOutput = `[{"type":"reasoning","encrypted_content":"opaque-fixture"},{"role":"assistant","content":[{"type":"output_text","text":"Added a boundary case."}]}]`
+
+func TestConversationSFTPIndependentDelivery(t *testing.T) {
+	setupConversationExportJobTestDB(t)
+	restoreConversationLogTestSettings(t)
+	prev := common.ConversationLogStoreConfigured
+	common.ConversationLogStoreConfigured = true
+	cfg := &monthdelivery.Config{Mode: "pilot", Scope: "test-scope", Channels: map[int]monthdelivery.Policy{3: {Platform: "openai", Models: []string{"gpt-6-sol"}}}}
+	old := deliveryConfig.Swap(cfg)
+	t.Cleanup(func() { deliveryConfig.Store(old); common.ConversationLogStoreConfigured = prev })
+	updateConversationLogTestSettings(t, map[string]string{"capture_enabled": "true", "async_write_enabled": "false", "retain_original_bodies": "false"})
+	waitConversationLogCapacityStatus(t)
+	db := model.LOG_DB
+	// Upgrade from the previous production schema with a retained row.
+	oldLog := &model.ConversationLog{RequestId: "existing", CreatedAt: time.Now().Unix(), RequestBody: "retained", StorageBytes: 8}
+	require.NoError(t, model.CreateConversationLog(oldLog))
+	migrate := func() {
+		require.NoError(t, db.AutoMigrate(&model.ConversationSFTPBatch{}, &model.ConversationSFTPItem{}, &model.ConversationSFTPReject{}))
+	}
+	migrate()
+	rid := "resp_" + strings.Repeat("b", 40)
+	request := strings.TrimSuffix(testSFTPGPT, "}") + `,"stream":true}`
+	events := "event: response.created\r\ndata: " + `{"type":"response.created","response":{"id":"` + rid + `"}}` + "\r\n\r\ndata: " + `{"type":"response.completed","response":{"id":"` + rid + `","output":` + testSFTPOutput + `,"usage":{"input_tokens":8,"output_tokens":0}}}` + "\n\ndata: [DONE]\n\n"
+	send := func(channel int, body string) {
+		captureSFTPRequest(t, channel, types.RelayFormatOpenAIResponses, "gpt-6-sol", "/v1/responses", request, body, true)
+	}
+	send(4, events)
+	send(3, events)
+	send(3, events)
+	send(3, strings.ReplaceAll(events, rid, "msg_unacceptable"))
+	send(3, strings.ReplaceAll(events, rid, "chatcmpl-bad"))
+	migrate()
+	var logs []model.ConversationLog
+	require.NoError(t, db.Order("id ASC").Find(&logs).Error)
+	require.Len(t, logs, 6)
+	assert.Equal(t, "retained", logs[0].RequestBody)
+	assert.Empty(t, logs[2].UpstreamResponseBodyRaw)
+	assert.Zero(t, logs[2].ExportedAt)
+	stats, err := GetConversationSFTPStatus(t.Context())
+	require.NoError(t, err)
+	require.EqualValues(t, 1, stats.Pending)
+	refused := map[string]int64{}
+	for _, v := range stats.Rejects {
+		refused[v.Reason] += v.Rejected
+	}
+	assert.Equal(t, map[string]int64{"request_id": 2, "duplicate": 1}, refused)
+	// The outbox survives deletion of a source partition. A retry regenerates
+	// the exact same archive without advancing the S3 state.
+	require.NoError(t, db.Where("id > ?", oldLog.Id).Delete(&model.ConversationLog{}).Error)
+	now := time.Now().Add(72 * time.Hour)
+	b, a, err := nextDelivery(t.Context(), *cfg, now)
+	require.NoError(t, err)
+	require.NotNil(t, a)
+	defer a.Remove()
+	assert.NotEqual(t, b.SourceDay, b.Directory)
+	assert.Equal(t, now.In(monthdelivery.Beijing).Format(monthdelivery.DayLayout), b.Directory)
+	var item model.ConversationSFTPItem
+	require.NoError(t, db.First(&item).Error)
+	r, err := monthdelivery.Decode(item.Payload)
+	require.NoError(t, err)
+	assert.Equal(t, "STREAM", r.Meta.RequestMode)
+	assert.Equal(t, rid, r.Meta.RequestID)
+	assert.EqualValues(t, 8, r.Meta.InputTokens)
+	assert.EqualValues(t, 0, r.Meta.OutputTokens)
+	assert.Equal(t, 200, r.Meta.HTTPStatus)
+	assert.Equal(t, 2, strings.Count(string(r.Response), "\n"))
+	assert.NotContains(t, string(r.Response), "[DONE]")
+	assert.NotContains(t, string(r.Response), "data: ")
+	second := model.ConversationSFTPBatch{Scope: b.Scope, SourceDay: b.SourceDay, Directory: b.Directory}
+	require.Error(t, model.ReserveSFTPBatch(t.Context(), &second, a))
+	retry, copyArchive, err := nextDelivery(t.Context(), *cfg, now)
+	require.NoError(t, err)
+	require.NotNil(t, copyArchive)
+	defer copyArchive.Remove()
+	assert.Equal(t, a.SHA256, copyArchive.SHA256)
+	assert.Equal(t, b.ID, retry.ID)
+	late, rebuilt, err := nextDelivery(t.Context(), *cfg, now.Add(24*time.Hour))
+	require.NoError(t, err)
+	require.NotNil(t, rebuilt)
+	defer rebuilt.Remove()
+	assert.NotEqual(t, b.Directory, late.Directory)
+	require.Error(t, model.SetSFTPState(t.Context(), *b, model.SFTPPublishing, 0))
+	b = late
+	require.NoError(t, model.SetSFTPState(t.Context(), *b, model.SFTPPublishing, 0))
+	require.Error(t, model.SetSFTPState(t.Context(), *b, model.SFTPPublishing, 0))
+	held, archive, err := nextDelivery(t.Context(), *cfg, now)
+	require.NoError(t, err)
+	require.NotNil(t, held)
+	assert.Nil(t, archive)
+	require.NoError(t, model.SetSFTPState(t.Context(), *held, model.SFTPSent, now.Unix()))
+	sent, err := model.SFTPPilotSent(t.Context(), cfg.Scope)
+	require.NoError(t, err)
+	assert.True(t, sent)
+	require.Error(t, model.ReleaseSFTPReservation(t.Context(), *b))
+	require.NoError(t, model.ArchiveSFTPBatches(t.Context(), cfg.Scope, now.Unix()+1))
+	require.NoError(t, db.First(&item).Error)
+	assert.Empty(t, item.Payload)
+	send(3, events)
+	stats, err = GetConversationSFTPStatus(t.Context())
+	require.NoError(t, err)
+	assert.Zero(t, stats.Pending)
+	// A failed outbox insertion cannot commit only the source and daily counter.
+	require.NoError(t, db.Migrator().DropTable(&model.ConversationSFTPItem{}))
+	failed := &model.ConversationLog{CreatedAt: time.Now().Unix(), RequestId: "no-partial-write", Delivery: &monthdelivery.Candidate{
+		Scope: cfg.Scope, Format: "openai_responses", Platform: "openai", Model: "gpt-6-sol", Status: 200, Stream: true, Request: []byte(request), Response: []byte(events), CompletedAt: now.UnixMilli()}}
+	require.Error(t, model.CreateConversationLog(failed))
+	var count int64
+	require.NoError(t, db.Model(&model.ConversationLog{}).Where("request_id = ?", "no-partial-write").Count(&count).Error)
+	assert.Zero(t, count)
+}
+
+func TestConversationSFTPNativeIDs(t *testing.T) {
+	setupConversationExportJobTestDB(t)
+	db := model.LOG_DB
+	require.NoError(t, db.AutoMigrate(&model.ConversationSFTPBatch{}, &model.ConversationSFTPItem{}, &model.ConversationSFTPReject{}))
+	restoreConversationLogTestSettings(t)
+	prev := common.ConversationLogStoreConfigured
+	common.ConversationLogStoreConfigured = true
+	cfg := &monthdelivery.Config{Mode: "queue", Scope: "native", Channels: map[int]monthdelivery.Policy{
+		1: {Platform: "anthropic", Models: []string{"claude-opus-5"}},
+		2: {Platform: "ai_studio", Models: []string{"gemini-2.5-pro"}},
+		3: {Platform: "openai", Models: []string{"gemini-2.5-flash"}},
+	}}
+	old := deliveryConfig.Swap(cfg)
+	t.Cleanup(func() { deliveryConfig.Store(old); common.ConversationLogStoreConfigured = prev })
+	updateConversationLogTestSettings(t, map[string]string{"capture_enabled": "true", "async_write_enabled": "false"})
+	waitConversationLogCapacityStatus(t)
+	captureSFTPRequest(t, 1, types.RelayFormatClaude, "claude-opus-5", "/v1/messages",
+		`{"model":"claude-opus-5","messages":`+testSFTPClaude+`,"stream":true}`,
+		"data: "+`{"type":"message_start","message":{"role":"assistant","id":"msg_01Demo","usage":{"input_tokens":8,"output_tokens":1}}}`+"\n\n"+
+			"data: "+`{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}`+"\n\n"+
+			"data: "+`{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"fixture-proof"}}`+"\n\n"+
+			"data: "+`{"type":"content_block_stop","index":0}`+"\n\n"+
+			"data: "+`{"type":"content_block_start","index":1,"content_block":{"type":"text","text":"Finished."}}`+"\n\n"+
+			"data: "+`{"type":"content_block_stop","index":1}`+"\n\n"+
+			"data: "+`{"type":"message_delta","usage":{"output_tokens":9}}`+"\n\ndata: "+`{"type":"message_stop"}`+"\n\n", true)
+	const gemReq = `{"contents":[{"role":"user","parts":[{"text":"Compare plans."}]},{"role":"model","parts":[{"functionCall":{"name":"read","args":{}}}]},{"role":"user","parts":[{"functionResponse":{"name":"read","response":{"status":"ok"}}}]},{"role":"model","parts":[{"text":"Dates changed."}]},{"role":"user","parts":[{"text":"Check the dates."}]}]}`
+	const gemResp = `{"responseId":"gYm_X-123","candidates":[{"content":{"role":"model","parts":[{"text":"hello"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":4}}`
+	gem := func(channel int, upstream, req string) {
+		captureSFTPRequest(t, channel, types.RelayFormatGemini, upstream, "/v1beta/models/gemini-2.5-pro:generateContent", req, gemResp, false)
+	}
+	for _, override := range []func(*relaycommon.RelayInfo){
+		func(info *relaycommon.RelayInfo) { info.UserId = 0 },
+		func(info *relaycommon.RelayInfo) { info.IsChannelTest = true },
+		func(info *relaycommon.RelayInfo) { info.IsPlayground = true },
+	} {
+		captureSFTPRequest(t, 2, types.RelayFormatGemini, "gemini-2.5-pro", "/v1beta/models/gemini-2.5-pro:generateContent", gemReq, gemResp, false, override)
+	}
+	gem(9, "gemini-2.5-pro", gemReq) // not an authorized channel
+	gem(2, "not-allowed", gemReq)    // model not in policy; no request.model to fall back to
+	gem(2, "gemini-2.5-pro", `{"model":"different","contents":[]}`)
+	gem(2, "gemini-2.5-pro", gemReq)
+	gem(2, "gemini-2.5-pro", gemReq)
+	captureSFTPRequest(t, 3, types.RelayFormatOpenAI, "gemini-2.5-flash", "/v1/chat/completions",
+		`{"model":"gemini-2.5-flash","messages":`+testSFTPChat+`}`,
+		`{"id":"chatcmpl-demoA","choices":[{"message":{"role":"assistant","reasoning_content":"fixture","content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"completion_tokens":3}}`, false)
+	var rows []model.ConversationSFTPItem
+	require.NoError(t, db.Order("id ASC").Find(&rows).Error)
+	require.Len(t, rows, 3)
+	for i, want := range []struct {
+		id, protocol, modelName string
+		in, out                 int64
+	}{
+		{"msg_01Demo", "ANTHROPIC", "claude-opus-5", 8, 9},
+		{"gYm_X-123", "VERTEX", "gemini-2.5-pro", 3, 4},
+		{"chatcmpl-demoA", "OPENAI", "gemini-2.5-flash", 12, 3},
+	} {
+		got, err := monthdelivery.Decode(rows[i].Payload)
+		require.NoError(t, err)
+		assert.Equal(t, want.id, got.Meta.RequestID)
+		assert.Equal(t, want.protocol, got.Meta.Protocol)
+		assert.Equal(t, want.modelName, got.Meta.ModelName)
+		assert.Equal(t, want.in, got.Meta.InputTokens)
+		assert.Equal(t, want.out, got.Meta.OutputTokens)
+		if want.protocol == "VERTEX" {
+			assert.JSONEq(t, gemReq, string(got.Request))
+		}
+	}
+	status, err := GetConversationSFTPStatus(t.Context())
+	require.NoError(t, err)
+	assert.EqualValues(t, 3, status.Pending)
+	reasons := map[string]int64{}
+	for _, r := range status.Rejects {
+		reasons[r.Reason] += r.Rejected
+	}
+	assert.Equal(t, map[string]int64{"model": 1, "duplicate": 1}, reasons)
+	var marked int64
+	require.NoError(t, db.Model(&model.ConversationLog{}).Where("exported_at > ?", 0).Count(&marked).Error)
+	assert.Zero(t, marked)
+}
+
+func TestConversationSFTPOperator(t *testing.T) {
+	setupConversationExportJobTestDB(t)
+	db := model.LOG_DB
+	require.NoError(t, db.AutoMigrate(&model.ConversationSFTPBatch{}, &model.ConversationSFTPItem{}, &model.ConversationSFTPReject{}))
+	cfg := monthdelivery.Config{Mode: "queue", Scope: "authorized", Channels: map[int]monthdelivery.Policy{8: {Platform: "azure", Models: []string{"gpt-6-sol"}}}}
+	dir := t.TempDir()
+	line := func(id int) string {
+		return fmt.Sprintf(`{"completed_at":"2026-12-16T16:05:06Z","status_code":200,"path":"/v1/responses?test","request":%s,"response":{"id":"resp_%040x","output":%s,"usage":{"input_tokens":2,"output_tokens":4}}}`+"\n", testSFTPGPT, id, testSFTPOutput)
+	}
+	write := func(name string, body string) string {
+		f := filepath.Join(dir, name+".jsonl.gz")
+		out, err := os.OpenFile(f, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		require.NoError(t, err)
+		zw := gzip.NewWriter(out)
+		_, err = io.WriteString(zw, body)
+		require.NoError(t, err)
+		require.NoError(t, zw.Close())
+		require.NoError(t, out.Close())
+		return f
+	}
+	raw := write("ok", line(1)+line(2))
+	single := write("single", line(1))
+	foreign := write("wrong", line(1)+line(4))
+	malformed := write("invalid", line(1)+strings.Replace(line(2), `"input_tokens":2`, `"input_tokens":"2"`, 1))
+	notAllowed := write("alias", strings.Replace(line(1), "gpt-6-sol", "alias", 1))
+	run := func(args ...string) error { return runSFTPOperation(t.Context(), cfg, args, io.Discard) }
+	require.Error(t, run("import", "9", raw))
+	require.Error(t, run("import", "8", malformed))
+	require.Error(t, run("import", "8", notAllowed))
+	require.Error(t, run("import", "8", single, "9", single))
+	require.NoError(t, run("import", "8", raw))
+	require.Error(t, run("import", "8", raw))
+	preview := filepath.Join(dir, "preview")
+	require.NoError(t, run("preview", preview))
+	require.Error(t, run("preview", preview))
+	st, err := os.Stat(filepath.Join(preview, "batch_00001.tar.gz"))
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0600), st.Mode().Perm())
+	stats, err := model.SFTPStats(t.Context(), cfg.Scope, "2026-12-01")
+	require.NoError(t, err)
+	assert.EqualValues(t, 2, stats.Pending)
+	assert.Empty(t, stats.Batches)
+	now := time.Date(2026, 12, 18, 3, 0, 0, 0, time.UTC)
+	b, a, err := nextDelivery(t.Context(), cfg, now)
+	require.NoError(t, err)
+	require.NotNil(t, a)
+	defer a.Remove()
+	assert.Equal(t, "2026-12-17", b.SourceDay)
+	id := strconv.FormatInt(b.ID, 10)
+	require.Error(t, run("resolve", id, b.Digest, "received"))
+	require.NoError(t, model.SetSFTPState(t.Context(), *b, model.SFTPPublishing, 0))
+	require.Error(t, run("resolve", id, strings.Repeat("0", 64), "received"))
+	require.Error(t, run("resolve", id, b.Digest, "unknown"))
+	require.NoError(t, run("resolve", id, b.Digest, "not-received"))
+	require.NoError(t, model.SetSFTPState(t.Context(), *b, model.SFTPPublishing, 0))
+	require.NoError(t, run("resolve", id, b.Digest, "received"))
+	require.Error(t, run("resolve", id, b.Digest, "not-received"))
+	require.Error(t, run("correct", id, "8", raw))
+	b.Status = model.SFTPSent
+	require.NoError(t, model.SetSFTPState(t.Context(), *b, model.SFTPReturned, 0))
+	require.Error(t, run("correct", id, "8", single))
+	require.Error(t, run("correct", id, "8", foreign))
+	stats, err = model.SFTPStats(t.Context(), cfg.Scope, "2026-12-01")
+	require.NoError(t, err)
+	assert.Zero(t, stats.Pending)
+	assert.EqualValues(t, 1, stats.Returned)
+	corrected := write("corrected", strings.ReplaceAll(line(1)+line(2), `"output_tokens":4`, `"output_tokens":9`))
+	second := write("second", strings.ReplaceAll(line(2), `"output_tokens":4`, `"output_tokens":9`))
+	require.Error(t, run("correct", id, "8", single, "9", second))
+	require.NoError(t, run("correct", id, "8", single, "8", second))
+	require.Error(t, run("correct", id, "8", corrected))
+	stats, err = model.SFTPStats(t.Context(), cfg.Scope, "2026-12-01")
+	require.NoError(t, err)
+	assert.EqualValues(t, 2, stats.Pending)
+	assert.Zero(t, stats.Returned)
+	require.Len(t, stats.Batches, 1)
+	assert.Equal(t, model.SFTPCorrected, stats.Batches[0].Status)
+	again, aa, err := nextDelivery(t.Context(), cfg, now)
+	require.NoError(t, err)
+	require.NotNil(t, aa)
+	defer aa.Remove()
+	assert.NotEqual(t, b.ID, again.ID)
+	assert.NotEqual(t, b.Digest, again.Digest)
+	assert.Equal(t, 2, again.Records)
+	other, err := model.SFTPStats(t.Context(), "different-recipient", "2026-12-01")
+	require.NoError(t, err)
+	assert.EqualValues(t, 2, other.Held)
+	assert.Zero(t, other.Pending)
+	// Returned packages must remain visible after the recent list rolls over.
+	reject := model.ConversationSFTPBatch{Scope: cfg.Scope, Status: model.SFTPReturned, Records: 1}
+	require.NoError(t, db.Create(&reject).Error)
+	history := make([]model.ConversationSFTPBatch, 50)
+	for i := range history {
+		history[i] = model.ConversationSFTPBatch{Scope: cfg.Scope, Status: model.SFTPSent, Records: 1}
+	}
+	require.NoError(t, db.Create(&history).Error)
+	stats, err = model.SFTPStats(t.Context(), cfg.Scope, "2026-12-01")
+	require.NoError(t, err)
+	require.Len(t, stats.Attention, 1)
+	assert.Equal(t, reject.ID, stats.Attention[0].ID)
+}
+
+func TestConversationSFTPDeadlinePriority(t *testing.T) {
+	setupConversationExportJobTestDB(t)
+	db := model.LOG_DB
+	require.NoError(t, db.AutoMigrate(&model.ConversationSFTPBatch{}, &model.ConversationSFTPItem{}, &model.ConversationSFTPReject{}))
+	ctx := t.Context()
+	cfg := monthdelivery.Config{Mode: "automatic", Scope: "deadline", Channels: map[int]monthdelivery.Policy{3: {Platform: "openai", Models: []string{"gpt-6-sol"}}}}
+	const historical, due, current = "2026-12-10", "2026-12-17", "2026-12-18"
+	now := time.Date(2026, 12, 17, 16, 15, 0, 0, time.UTC) // 00:15 in Beijing
+	queue := func(day string, id int) {
+		stamp, err := time.ParseInLocation(monthdelivery.DayLayout, day, monthdelivery.Beijing)
+		require.NoError(t, err)
+		c := monthdelivery.Candidate{
+			Scope: cfg.Scope, Format: "openai_responses", Platform: "openai", Model: "gpt-6-sol",
+			Status: 200, CompletedAt: stamp.UnixMilli(),
+			Request:  []byte(testSFTPGPT),
+			Response: []byte(fmt.Sprintf(`{"id":"resp_%040x","output":%s,"usage":{"input_tokens":2,"output_tokens":4}}`, id, testSFTPOutput)),
+		}
+		require.NoError(t, model.CreateConversationLog(&model.ConversationLog{CreatedAt: stamp.Unix(), Delivery: &c}))
+	}
+	next := func() *model.ConversationSFTPBatch {
+		b, a, err := nextDelivery(ctx, cfg, now)
+		require.NoError(t, err)
+		require.NotNil(t, a)
+		a.Remove()
+		return b
+	}
+	queue(historical, 1)
+	queue(current, 2)
+	older := next()
+	require.Equal(t, historical, older.SourceDay)
+	queue(due, 3)
+	first := next()
+	require.Equal(t, due, first.SourceDay, "an unpublished backfill must yield to yesterday's deadline")
+	require.Equal(t, due, first.Directory)
+	require.Error(t, model.SetSFTPState(ctx, *older, model.SFTPPublishing, 0))
+	require.NoError(t, model.SetSFTPState(ctx, *first, model.SFTPPublishing, 0))
+	queue(due, 4)
+	locked, archive, err := nextDelivery(ctx, cfg, now)
+	require.NoError(t, err)
+	require.Nil(t, archive)
+	require.Equal(t, first.ID, locked.ID, "never preempt an uncertain publication")
+	require.NoError(t, model.SetSFTPState(ctx, *locked, model.SFTPSent, now.Unix()))
+	second := next()
+	require.Equal(t, due, second.SourceDay, "select yesterday before an older queued backfill")
+	require.NoError(t, model.SetSFTPState(ctx, *second, model.SFTPPublishing, 0))
+	second.Status = model.SFTPPublishing
+	require.NoError(t, model.SetSFTPState(ctx, *second, model.SFTPSent, now.Unix()))
+	resumed := next()
+	require.Equal(t, historical, resumed.SourceDay)
+	require.Equal(t, current, resumed.Directory)
+}
+
+func TestConversationSFTPDeadline(t *testing.T) {
+	midnight := time.Date(2026, 12, 17, 16, 0, 0, 0, time.UTC)
+	assert.Equal(t, "2026-12-17", sftpDirectory("2026-12-17", midnight.Add(44*time.Minute+59*time.Second)))
+	assert.Equal(t, "2026-12-18", sftpDirectory("2026-12-17", midnight.Add(45*time.Minute)))
+	assert.Equal(t, "2026-12-18", sftpDirectory("2026-12-10", midnight))
 }

@@ -116,6 +116,7 @@ func TestConversationManagementOnlyAllowsDashboardSessions(t *testing.T) {
 	for _, route := range []struct{ method, path string }{
 		{http.MethodPost, "/api/conversation_logs/s3/speed_test"},
 		{http.MethodGet, "/api/conversation_logs/daily_stats"},
+		{http.MethodGet, "/api/conversation_logs/sftp"},
 	} {
 		t.Run(route.path, func(t *testing.T) {
 			rule, ok := middleware.AccessTokenRouteRule(route.method + " " + route.path)
@@ -141,7 +142,7 @@ func TestConversationDailyStatsDashboardAccess(t *testing.T) {
 		common.ConversationLogStoreConfigured, common.SessionSecret = configured, secret
 	})
 	common.SessionSecret = "daily-stats-test-only"
-	require.NoError(t, model.DB.AutoMigrate(&model.UserSession{}, &model.AuditLog{}, &model.ConversationDailyVolume{}, &model.ConversationLog{}, &model.ConversationExportJob{}, &model.ConversationS3UploadLog{}))
+	require.NoError(t, model.DB.AutoMigrate(&model.UserSession{}, &model.AuditLog{}, &model.ConversationDailyVolume{}, &model.ConversationLog{}, &model.ConversationExportJob{}, &model.ConversationS3UploadLog{}, &model.ConversationSFTPItem{}, &model.ConversationSFTPBatch{}, &model.ConversationSFTPReject{}))
 	now := common.GetTimestamp()
 	require.NoError(t, model.DB.Create(&model.ConversationDailyVolume{CaptureSince: now - 60}).Error)
 	require.NoError(t, model.CreateConversationLog(&model.ConversationLog{CreatedAt: now, StorageBytes: 123, RequestBody: "private-message"}))
@@ -167,6 +168,16 @@ func TestConversationDailyStatsDashboardAccess(t *testing.T) {
 			require.NoError(t, model.DB.Create(&user).Error)
 			bundle, err := service.CreateLoginSession(user.Id, "password", "127.0.0.1", "daily-stats-test")
 			require.NoError(t, err)
+			sftpReq := httptest.NewRequest(http.MethodGet, "/api/conversation_logs/sftp", nil)
+			sftpReq.Header.Set("Authorization", "Bearer "+bundle.AccessToken)
+			sftpResp := httptest.NewRecorder()
+			engine.ServeHTTP(sftpResp, sftpReq)
+			require.Equal(t, tc.want, sftpResp.Code)
+			if tc.want == http.StatusOK {
+				assert.Equal(t, "no-store", sftpResp.Header().Get("Cache-Control"))
+				assert.Contains(t, sftpResp.Body.String(), `"mode":"off"`)
+				assert.NotContains(t, sftpResp.Body.String(), "private-")
+			}
 			req := httptest.NewRequest(http.MethodGet, "/api/conversation_logs/daily_stats?days=2", nil)
 			req.Header.Set("Authorization", "Bearer "+bundle.AccessToken)
 			resp := httptest.NewRecorder()

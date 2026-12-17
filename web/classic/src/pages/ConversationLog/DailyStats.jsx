@@ -17,11 +17,11 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 
-import React, { useEffect, useState } from 'react';
+import React, { useState } from 'react';
 import { Banner, Button, Card, Spin, Typography } from '@douyinfe/semi-ui';
 import { IconRefresh } from '@douyinfe/semi-icons';
 import { useTranslation } from 'react-i18next';
-import { API } from '../../helpers';
+import useDeliveryReport from './useDeliveryReport';
 import DailyVolumes from './DailyVolumes';
 
 const { Text, Title } = Typography;
@@ -29,51 +29,8 @@ const { Text, Title } = Typography;
 export default function DailyStats({ active }) {
   const { t } = useTranslation();
   const [days, setDays] = useState(7);
-  const [revision, setRevision] = useState(0);
-  const [stats, setStats] = useState(null);
-  const [loading, setLoading] = useState(false);
-  const [failed, setFailed] = useState(false);
-
-  useEffect(() => {
-    if (!active) return;
-    const controller = new AbortController();
-    const { signal } = controller;
-    let pending = false;
-    const load = async (background) => {
-      if (pending || document.hidden) return;
-      pending = true;
-      if (!background) setLoading(true);
-      try {
-        const { data } = await API.get('/api/conversation_logs/daily_stats', {
-          params: { days },
-          signal,
-          disableDuplicate: true,
-          skipErrorHandler: true,
-        });
-        if (signal.aborted) return;
-        if (!data.success || !data.data?.days?.length) {
-          setFailed(true);
-          return;
-        }
-        setStats(data.data);
-        setFailed(false);
-      } catch {
-        if (!signal.aborted) setFailed(true);
-      } finally {
-        pending = false;
-        if (!signal.aborted) setLoading(false);
-      }
-    };
-    load(false);
-    const refresh = () => load(true);
-    const timer = window.setInterval(refresh, 60000);
-    document.addEventListener('visibilitychange', refresh);
-    return () => {
-      controller.abort();
-      window.clearInterval(timer);
-      document.removeEventListener('visibilitychange', refresh);
-    };
-  }, [active, days, revision]);
+  const { stats, setStats, failed, setFailed, loading, refresh } =
+    useDeliveryReport(active, '/api/conversation_logs/daily_stats', days);
 
   return (
     <section aria-label={t('Daily volumes')} className='mt-3 space-y-3'>
@@ -108,7 +65,7 @@ export default function DailyStats({ active }) {
             icon={<IconRefresh />}
             aria-label={t('Refresh')}
             loading={loading}
-            onClick={() => setRevision((value) => value + 1)}
+            onClick={refresh}
           >
             {t('Refresh')}
           </Button>

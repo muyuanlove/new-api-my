@@ -66,6 +66,7 @@ import {
 } from '../../helpers';
 import ExportJobs from './ExportJobs';
 import S3UploadLogs from './S3UploadLogs';
+import SFTPDelivery from './SFTPDelivery';
 import MonitorPanel from './MonitorPanel';
 import DailyStats from './DailyStats';
 import PartitionPanel from './PartitionPanel';
@@ -1846,6 +1847,9 @@ const ConversationLog = () => {
         </Tabs.TabPane>
         <Tabs.TabPane tab={t('S3 上传记录')} itemKey='s3_uploads'>
           <S3UploadLogs active={activeTab === 's3_uploads'} />
+        </Tabs.TabPane>
+        <Tabs.TabPane tab={t('SFTP delivery')} itemKey='sftp'>
+          <SFTPDelivery active={activeTab === 'sftp'} />
         </Tabs.TabPane>
         <Tabs.TabPane tab={t('分片导出任务')} itemKey='export_jobs'>
           <ExportJobs

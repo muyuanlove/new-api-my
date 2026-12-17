@@ -262,6 +262,7 @@ func SetApiRouter(router *gin.Engine) {
 			conversationLogRoute.GET("/monitor_stats", controller.GetConversationLogMonitorStats)
 			conversationLogRoute.GET("/chart_stats", controller.GetConversationLogChartStats)
 			conversationLogRoute.GET("/daily_stats", controller.GetConversationLogDailyStats)
+			conversationLogRoute.GET("/sftp", controller.GetConversationSFTPStatus)
 			conversationLogRoute.GET("/partitions", controller.GetConversationLogPartitions)
 			conversationLogRoute.GET("/export_summary", controller.GetConversationLogExportSummary)
 			conversationLogRoute.GET("/h2_preflight", controller.GetConversationLogH2Preflight)

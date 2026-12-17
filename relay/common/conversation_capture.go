@@ -77,11 +77,13 @@ type ConversationCapture struct {
 	upstreamResponseBodyRaw []byte
 	clientResponseBody      []byte
 	streamChunksPath        string
+	statusCode              int
 	requestTime             int64
 	responseTime            int64
 }
 
 type ConversationCaptureSnapshot struct {
+	StatusCode              int
 	ClientRequestBody       []byte
 	UpstreamRequestBody     []byte
 	UpstreamResponseBodyRaw []byte
@@ -156,6 +158,7 @@ func (capture *ConversationCapture) Snapshot() ConversationCaptureSnapshot {
 	capture.mu.Lock()
 	defer capture.mu.Unlock()
 	return ConversationCaptureSnapshot{
+		StatusCode:              capture.statusCode,
 		ClientRequestBody:       cloneBytes(capture.clientRequestBody),
 		UpstreamRequestBody:     cloneBytes(capture.upstreamRequestBody),
 		UpstreamResponseBodyRaw: cloneBytes(capture.upstreamResponseBodyRaw),
@@ -337,6 +340,9 @@ func WrapConversationUpstreamResponse(info *RelayInfo, resp *http.Response) {
 	if info == nil || info.ConversationCapture == nil || resp == nil || resp.Body == nil {
 		return
 	}
+	info.ConversationCapture.mu.Lock()
+	info.ConversationCapture.statusCode = resp.StatusCode
+	info.ConversationCapture.mu.Unlock()
 	resp.Body = &conversationCaptureReadCloser{
 		ReadCloser: resp.Body,
 		capture:    info.ConversationCapture,

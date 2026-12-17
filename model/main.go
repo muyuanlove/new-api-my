@@ -452,6 +452,9 @@ func migrateLOGDB() error {
 	if err := migrateConversationDailyVolumes(LOG_DB, common.GetTimestamp()); err != nil {
 		return err
 	}
+	if err := LOG_DB.AutoMigrate(&ConversationSFTPItem{}, &ConversationSFTPBatch{}, &ConversationSFTPReject{}); err != nil {
+		return err
+	}
 	if _, err := ensureConversationLogStartupPartitions(common.GetTimestamp()); err != nil {
 		return err
 	}

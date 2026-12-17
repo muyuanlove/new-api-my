@@ -11,6 +11,83 @@ import (
 )
 
 type RawMessage = json.RawMessage
+type JSONNumber = json.Number
+
+// MarshalJSONText is for standalone JSON documents, not embedded HTML.
+func MarshalJSONText(v any) ([]byte, error) {
+	var out bytes.Buffer
+	enc := json.NewEncoder(&out)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(out.Bytes(), []byte{'\n'}), nil
+}
+
+// DecodeUniqueJSON is for data that must be inspected and then emitted to a
+// different parser. Do not lose integer precision or silently choose between
+// duplicate keys. Bound nesting independently from the relay's normal codec.
+func DecodeUniqueJSON(data []byte) (any, error) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	value, err := readUniqueValue(dec, 0)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, errors.New("unexpected trailing JSON")
+	}
+	return value, nil
+}
+
+func readUniqueValue(dec *json.Decoder, depth int) (any, error) {
+	if depth > 96 {
+		return nil, errors.New("JSON nesting limit exceeded")
+	}
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	switch tok {
+	case json.Delim('{'):
+		obj := map[string]any{}
+		for dec.More() {
+			key, err := dec.Token()
+			name, ok := key.(string)
+			if err != nil || !ok {
+				return nil, errors.New("invalid JSON key")
+			}
+			if _, duplicate := obj[name]; duplicate {
+				return nil, errors.New("duplicate JSON key")
+			}
+			obj[name], err = readUniqueValue(dec, depth+1)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if end, err := dec.Token(); err != nil || end != json.Delim('}') {
+			return nil, errors.New("invalid JSON object")
+		}
+		return obj, nil
+	case json.Delim('['):
+		values := []any{}
+		for dec.More() {
+			child, err := readUniqueValue(dec, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			values = append(values, child)
+		}
+		if end, err := dec.Token(); err != nil || end != json.Delim(']') {
+			return nil, errors.New("invalid JSON array")
+		}
+		return values, nil
+	case json.Delim(']'), json.Delim('}'):
+		return nil, errors.New("unexpected JSON delimiter")
+	default:
+		return tok, nil
+	}
+}
 
 // hostJSONCodec is the single place where the host chooses its JSON engine.
 // Swap the implementation here (for example to sonic.ConfigStd) and every

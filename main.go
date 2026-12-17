@@ -55,6 +55,9 @@ var classicBuildFS embed.FS
 var classicIndexPage []byte
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "sftp" {
+		os.Exit(service.RunSFTPOperator(os.Args[2:], os.Stdout))
+	}
 	if len(os.Args) > 1 && os.Args[1] == "plugin" {
 		os.Exit(jsplugin.RunCLI(os.Args[2:], os.Stdout, os.Stderr))
 	}
@@ -245,6 +248,10 @@ func main() {
 		port = strconv.Itoa(*common.Port)
 	}
 
+	deliveryCtx, stopDelivery := context.WithCancel(context.Background())
+	defer stopDelivery()
+	drainDelivery := make(chan struct{})
+	deliveryDone := service.StartConversationSFTP(deliveryCtx, drainDelivery)
 	srv := &http.Server{
 		Addr:    net.JoinHostPort(host, port),
 		Handler: server,
@@ -263,6 +270,7 @@ func main() {
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
 	sig := <-quit
+	close(drainDelivery)
 	common.SysLog(common.LogText("received signal: %v, shutting down...", sig))
 
 	// SSE streams may run for minutes; give them time to finish before forced exit
@@ -271,6 +279,13 @@ func main() {
 	defer cancel()
 	if err := srv.Shutdown(ctx); err != nil {
 		common.SysError(common.LogText("server forced to shutdown: %v", err))
+	}
+	// Finish an in-flight SFTP file within the same shutdown budget as HTTP.
+	// Never start the next package once shutdown has been requested.
+	select {
+	case <-deliveryDone:
+	case <-ctx.Done():
+		stopDelivery()
 	}
 	// 内存中的看板数据保存入库，避免重启丢失未落库数据 (issue #5679)
 	if common.DataExportEnabled {

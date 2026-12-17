@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/internal/monthdelivery"
 	"github.com/QuantumNous/new-api/pkg/cachex"
 	"github.com/QuantumNous/new-api/setting/conversation_log_setting"
 
@@ -21,6 +22,8 @@ import (
 )
 
 type ConversationLog struct {
+	Delivery *monthdelivery.Candidate `json:"-" gorm:"-"`
+
 	Id                      int    `json:"id" gorm:"index:idx_conversation_logs_created_id,priority:2;index:idx_conversation_logs_validation_created_id,priority:3;index:idx_conversation_logs_exported_created_id,priority:3;index:idx_conversation_logs_session_created_id,priority:3;index:idx_conversation_logs_validation_id,priority:2;index:idx_conversation_logs_export_batch_id_id,priority:2"`
 	CreatedAt               int64  `json:"created_at" gorm:"bigint;index:idx_conversation_logs_created_id,priority:1;index:idx_conversation_logs_validation_created_id,priority:2;index:idx_conversation_logs_exported_created_id,priority:2;index:idx_conversation_logs_session_created_id,priority:2"`
 	RequestId               string `json:"request_id" gorm:"type:varchar(64);index;default:''"`
@@ -476,8 +479,15 @@ func CreateConversationLogs(logs []*ConversationLog, batchSize int) error {
 	if batchSize <= 0 {
 		batchSize = len(logs)
 	}
-	err := LOG_DB.Transaction(func(tx *gorm.DB) error {
+	items, rejects, err := prepareDeliveryItems(logs)
+	if err != nil {
+		return err
+	}
+	err = LOG_DB.Transaction(func(tx *gorm.DB) error {
 		if err := tx.CreateInBatches(logs, batchSize).Error; err != nil {
+			return err
+		}
+		if err := saveDeliveryItems(tx, items, rejects); err != nil {
 			return err
 		}
 		return recordConversationCapture(tx, logs)

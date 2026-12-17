@@ -165,17 +165,21 @@ func estimateConversationLogMemoryBytes(log *model.ConversationLog) int64 {
 	if log == nil {
 		return 0
 	}
-	if log.StorageBytes > 0 {
-		return log.StorageBytes
+	var extra int64
+	if c := log.Delivery; c != nil {
+		extra = int64(len(c.Request) + len(c.Response))
 	}
-	return int64(len(log.RequestBody) +
-		len(log.ResponseBody) +
-		len(log.ClientRequestBody) +
-		len(log.ClientResponseBody) +
-		len(log.UpstreamRequestBody) +
-		len(log.UpstreamResponseBodyRaw) +
-		len(log.StreamChunksPath) +
-		len(log.UsageJSON) +
+	if log.StorageBytes > 0 {
+		return log.StorageBytes + extra
+	}
+	return extra + int64(len(log.RequestBody)+
+		len(log.ResponseBody)+
+		len(log.ClientRequestBody)+
+		len(log.ClientResponseBody)+
+		len(log.UpstreamRequestBody)+
+		len(log.UpstreamResponseBodyRaw)+
+		len(log.StreamChunksPath)+
+		len(log.UsageJSON)+
 		len(log.InvalidReason))
 }
 
