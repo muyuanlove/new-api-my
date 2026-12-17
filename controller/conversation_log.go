@@ -6,8 +6,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/netip"
-	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -860,43 +858,30 @@ func chunkInts(ids []int, batchSize int) [][]int {
 	return chunks
 }
 
-func secureSFTPConsole(c *gin.Context) bool {
+func matchesSFTPConsoleHost(c *gin.Context) bool {
 	if len(c.Request.Header.Values("Origin")) != 1 {
 		return false
 	}
 	origin, err := common.NormalizeOrigin(c.GetHeader("Origin"))
-	expected, hostErr := common.NormalizeOrigin("https://" + c.Request.Host)
-	if err != nil || hostErr != nil || origin != expected {
-		return false
-	}
-	if c.Request.TLS != nil {
-		return true
-	}
-	if len(c.Request.Header.Values("X-Forwarded-Proto")) != 1 || !strings.EqualFold(c.GetHeader("X-Forwarded-Proto"), "https") {
-		return false
-	}
-	peer, err := netip.ParseAddrPort(c.Request.RemoteAddr)
 	if err != nil {
 		return false
 	}
-	proxies, _, err := common.ResolveTrustedProxies(os.Getenv("TRUSTED_PROXIES"))
-	if err != nil {
-		return false
-	}
-	for _, raw := range proxies {
-		if network, e := netip.ParsePrefix(raw); e == nil && network.Contains(peer.Addr().Unmap()) {
-			return true
-		}
-		if ip, e := netip.ParseAddr(raw); e == nil && ip.Unmap() == peer.Addr().Unmap() {
-			return true
-		}
-	}
-	return false
+	scheme, _, _ := strings.Cut(origin, "://")
+	expected, err := common.NormalizeOrigin(scheme + "://" + c.Request.Host)
+	return err == nil && origin == expected
 }
 
 // UpdateSFTPConnection changes only the connection, not permission to deliver.
 // Request bodies and storage/SSH errors must never be copied into an audit event.
 func UpdateSFTPConnection(c *gin.Context) {
+	updateSFTP(c, false)
+}
+
+func UpdateSFTPDelivery(c *gin.Context) {
+	updateSFTP(c, true)
+}
+
+func updateSFTP(c *gin.Context, toggle bool) {
 	c.Header("Cache-Control", "no-store")
 	identity, ok := middleware.GetSessionAuthIdentity(c)
 	fail := func(status int, code string) {
@@ -907,7 +892,7 @@ func UpdateSFTPConnection(c *gin.Context) {
 		fail(http.StatusForbidden, "SFTP_ROOT_REQUIRED")
 		return
 	}
-	if !secureSFTPConsole(c) ||
+	if !matchesSFTPConsoleHost(c) ||
 		(c.GetHeader("Sec-Fetch-Site") != "" && c.GetHeader("Sec-Fetch-Site") != "same-origin") ||
 		c.ContentType() != "application/json" || c.GetHeader("X-SFTP-Action") != "save" {
 		fail(http.StatusForbidden, "SFTP_ORIGIN")
@@ -927,25 +912,45 @@ func UpdateSFTPConnection(c *gin.Context) {
 	}
 	fields, err := common.DecodeUniqueJSON(raw)
 	obj, valid := fields.(map[string]any)
-	if err != nil || !valid || len(obj) != 8 {
+	if err != nil || !valid {
 		fail(http.StatusBadRequest, "SFTP_INVALID")
 		return
 	}
-	for _, k := range []string{"host", "username", "password", "port", "protocol", "directory", "provider_code", "revision"} {
-		if obj[k] == nil {
+	var view monthdelivery.ConnectionView
+	var enabled bool
+	if toggle {
+		value, ok := obj["enabled"].(bool)
+		revision, _ := obj["revision"].(string)
+		if len(obj) != 2 || !ok || revision == "" {
 			fail(http.StatusBadRequest, "SFTP_INVALID")
 			return
 		}
+		enabled = value
+		view, err = service.SetConversationSFTPEnabled(c.Request.Context(), enabled, revision)
+	} else {
+		keys := []string{"host", "username", "password", "port", "protocol", "directory", "provider_code", "revision"}
+		if len(obj) != len(keys) {
+			fail(http.StatusBadRequest, "SFTP_INVALID")
+			return
+		}
+		for _, k := range keys {
+			if obj[k] == nil {
+				fail(http.StatusBadRequest, "SFTP_INVALID")
+				return
+			}
+		}
+		var update monthdelivery.ConnectionUpdate
+		if common.Unmarshal(raw, &update) != nil {
+			fail(http.StatusBadRequest, "SFTP_INVALID")
+			return
+		}
+		view, err = service.SaveSFTPConnection(update)
 	}
-	var update monthdelivery.ConnectionUpdate
-	if common.Unmarshal(raw, &update) != nil {
-		fail(http.StatusBadRequest, "SFTP_INVALID")
-		return
-	}
-	view, err := service.SaveSFTPConnection(update)
 	switch {
 	case errors.Is(err, monthdelivery.ErrStaleConnection):
 		fail(http.StatusConflict, "SFTP_STALE")
+	case errors.Is(err, service.ErrNoSFTPChannels):
+		fail(http.StatusConflict, "SFTP_CHANNELS")
 	case errors.Is(err, service.ErrRecipientPolicy):
 		fail(http.StatusConflict, "SFTP_POLICY")
 	case errors.Is(err, monthdelivery.ErrConnection):
@@ -953,7 +958,11 @@ func UpdateSFTPConnection(c *gin.Context) {
 	case err != nil:
 		fail(http.StatusInternalServerError, "SFTP_STORAGE")
 	default:
-		common.SysLog(common.LogText("SFTP connection saved: actor=%d", identity.UserID))
+		if toggle {
+			common.SysLog(common.LogText("SFTP delivery updated: actor=%d enabled=%t", identity.UserID, enabled))
+		} else {
+			common.SysLog(common.LogText("SFTP connection saved: actor=%d", identity.UserID))
+		}
 		common.ApiSuccess(c, view)
 	}
 }

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/internal/monthdelivery"
 	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
@@ -1718,4 +1719,118 @@ func TestConversationSFTPConnectionReload(t *testing.T) {
 	u.Username = "unauthorized"
 	_, err = SaveSFTPConnection(u)
 	require.ErrorIs(t, err, ErrRecipientPolicy)
+}
+
+func TestConversationSFTPDashboardLifecycle(t *testing.T) {
+	t.Chdir(t.TempDir())
+	t.Setenv("CONVERSATION_SFTP_CONFIG", "")
+	t.Setenv("CRYPTO_SECRET", "")
+	setupConversationExportJobTestDB(t)
+	db := model.LOG_DB
+	require.NoError(t, db.AutoMigrate(&model.Channel{}, &model.ConversationSFTPBatch{}, &model.ConversationSFTPItem{}, &model.ConversationSFTPReject{}))
+	mainDB, master, configured := model.DB, common.IsMasterNode, common.ConversationLogStoreConfigured
+	model.DB, common.IsMasterNode, common.ConversationLogStoreConfigured = db, true, true
+	t.Cleanup(func() {
+		model.DB, common.IsMasterNode, common.ConversationLogStoreConfigured = mainDB, master, configured
+	})
+	const captured = `{"conversation_log_enabled":true}`
+	for _, ch := range []model.Channel{
+		{Id: 1, Status: common.ChannelStatusEnabled, OtherSettings: captured},
+		{Id: 2, Status: common.ChannelStatusEnabled, OtherSettings: `{}`},
+		{Id: 3, Status: common.ChannelStatusManuallyDisabled, OtherSettings: captured},
+		{Id: 4, Status: common.ChannelStatusEnabled, OtherSettings: "bad settings"},
+	} {
+		require.NoError(t, db.Create(&ch).Error)
+	}
+	drain := make(chan struct{})
+	done := StartConversationSFTP(t.Context(), drain)
+	defer func() { close(drain); <-done }()
+	blank, err := monthdelivery.ConnectionStatus()
+	require.NoError(t, err)
+	require.Nil(t, deliveryConfig.Load())
+	u := monthdelivery.ConnectionUpdate{Connection: blank.Connection, Password: "local-test", Revision: blank.Revision}
+	u.Host = "transfer.example.invalid"
+	u.Username = "demo"
+	v, err := SaveSFTPConnection(u)
+	require.NoError(t, err)
+	require.Nil(t, deliveryConfig.Load())
+	insert := func(channel int, name string, channelType int) *monthdelivery.Candidate {
+		log := model.ConversationLog{ChannelId: channel, UpstreamModelName: name}
+		attachConversationSFTP(&log, relaycommon.ConversationCaptureSnapshot{}, channelType)
+		return log.Delivery
+	}
+	require.Nil(t, insert(1, "gpt-6-sol", 0))
+	v, err = SetConversationSFTPEnabled(t.Context(), true, v.Revision)
+	require.NoError(t, err)
+	cfg := deliveryConfig.Load()
+	require.NotNil(t, cfg)
+	require.Equal(t, "automatic", cfg.Mode)
+	require.Len(t, cfg.Channels, 1)
+	require.Contains(t, cfg.Channels, 1)
+	for _, tc := range []struct {
+		model       string
+		channelType int
+		platform    string
+	}{
+		{"gpt-6-sol", 0, "openai"},
+		{"claude-opus-5", 0, "anthropic"},
+		{"gemini-2.5-flash", 0, "ai_studio"},
+		{"gpt-6-astra", constant.ChannelTypeAzure, "azure"},
+		{"claude-opus-5", constant.ChannelTypeAws, "anthropic_on_aws"},
+		{"gemini-2.5-pro", constant.ChannelTypeVertexAi, "vertex"},
+	} {
+		c := insert(1, tc.model, tc.channelType)
+		require.NotNil(t, c)
+		assert.Equal(t, tc.platform, c.Platform)
+	}
+	for _, id := range []int{2, 3, 4, 99} {
+		assert.Nil(t, insert(id, "gpt-6-sol", 0))
+	}
+	for _, name := range []string{"glm-5.3", "kimi-k3", "gpt-6-unknown", "unknown"} {
+		assert.Nil(t, insert(1, name, 0))
+	}
+	// Existing unconfirmed publication is a durable fence. Never perform
+	// network I/O in this database test, including after sender restart.
+	b := model.ConversationSFTPBatch{Scope: cfg.Scope, Status: model.SFTPPublishing, Records: 1}
+	require.NoError(t, db.Create(&b).Error)
+	item := model.ConversationSFTPItem{Scope: cfg.Scope, RequestDigest: "fixture", Payload: []byte("retained"), SourceDay: "2026-01-02"}
+	require.NoError(t, db.Create(&item).Error)
+	v, err = SetConversationSFTPEnabled(t.Context(), false, v.Revision)
+	require.NoError(t, err)
+	require.Nil(t, deliveryConfig.Load())
+	require.Nil(t, insert(1, "claude-opus-5", 0))
+	var stored model.ConversationSFTPItem
+	require.NoError(t, db.First(&stored, item.ID).Error)
+	assert.Equal(t, item.Payload, stored.Payload)
+	close(drain)
+	<-done
+	drain = make(chan struct{})
+	done = StartConversationSFTP(t.Context(), drain)
+	require.Nil(t, deliveryConfig.Load())
+	v, err = SetConversationSFTPEnabled(t.Context(), true, v.Revision)
+	require.NoError(t, err)
+	require.Equal(t, cfg.Scope, deliveryConfig.Load().Scope)
+	status, err := GetConversationSFTPStatus(t.Context())
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, status.Pending)
+	assert.Equal(t, "automatic", status.Mode)
+	close(drain)
+	<-done
+	drain = make(chan struct{})
+	done = StartConversationSFTP(t.Context(), drain)
+	require.Equal(t, cfg.Scope, deliveryConfig.Load().Scope)
+	u.Revision = v.Revision
+	u.Password = "local-rotation"
+	v, err = SaveSFTPConnection(u)
+	require.NoError(t, err)
+	require.Equal(t, cfg.Scope, deliveryConfig.Load().Scope)
+	u.Revision = v.Revision
+	u.Username = "different"
+	_, err = SaveSFTPConnection(u)
+	require.NoError(t, err)
+	require.Nil(t, deliveryConfig.Load())
+	status, err = GetConversationSFTPStatus(t.Context())
+	require.NoError(t, err)
+	// Both the queued row and the unconfirmed batch are held for the old recipient.
+	assert.EqualValues(t, 2, status.Held)
 }

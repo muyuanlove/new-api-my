@@ -493,6 +493,12 @@ func CreateConversationLogs(logs []*ConversationLog, batchSize int) error {
 		return recordConversationCapture(tx, logs)
 	})
 	if err == nil {
+		if len(items) > 0 {
+			select {
+			case sftpQueueChanged <- struct{}{}:
+			default:
+			}
+		}
 		invalidateConversationLogStatsCacheThrottled(conversationLogCreateInvalidationInterval)
 	}
 	return err

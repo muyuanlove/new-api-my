@@ -52,7 +52,26 @@ type ConnectionUpdate struct {
 
 type storedConnection struct {
 	Connection
-	Sealed string `json:"sealed"`
+	Sealed   string              `json:"sealed"`
+	Delivery *deliveryPermission `json:"delivery,omitempty"`
+}
+
+// Missing permission is the original, connection-only file format.
+// The enabled flag and the exact authorized sources are authenticated with
+// the recipient. Editing the JSON must never grant permission to deliver.
+type deliveryPermission struct {
+	Enabled  bool  `json:"enabled"`
+	Channels []int `json:"channels"`
+}
+
+func (s storedConnection) associatedData() ([]byte, error) {
+	if s.Delivery == nil {
+		return common.Marshal(s.Connection)
+	}
+	return common.Marshal(struct {
+		Connection
+		Delivery *deliveryPermission `json:"delivery"`
+	}{s.Connection, s.Delivery})
 }
 
 var (
@@ -162,7 +181,10 @@ func (s storedConnection) password() (string, error) {
 	if err != nil {
 		return "", ErrConnectionStorage
 	}
-	aad, _ := common.Marshal(s.Connection)
+	aad, err := s.associatedData()
+	if err != nil {
+		return "", ErrConnectionStorage
+	}
 	plain, err := gcm.Open(nil, nil, raw, aad)
 	if err != nil || len(plain) == 0 {
 		return "", ErrConnectionStorage
@@ -217,6 +239,42 @@ func SaveConnection(u ConnectionUpdate) (ConnectionView, error) {
 		}
 		return ConnectionStatus()
 	}
+	next := storedConnection{Connection: u.Connection}
+	if previous.Connection == u.Connection && previous.Delivery != nil {
+		if _, err := previous.password(); err != nil {
+			return ConnectionView{}, err
+		}
+		next.Delivery = previous.Delivery
+	}
+	return saveSealed(next, u.Password)
+}
+
+// SwitchDelivery never accepts a password or destination from the toggle.
+func SwitchDelivery(revision string, enabled bool, channels []int) (ConnectionView, error) {
+	connectionMu.Lock()
+	defer connectionMu.Unlock()
+	s, rev, err := readConnection()
+	if err != nil {
+		return ConnectionView{}, err
+	}
+	if rev != revision {
+		return ConnectionView{}, ErrStaleConnection
+	}
+	if s.Sealed == "" || (enabled && len(channels) == 0) {
+		return ConnectionView{}, ErrConnection
+	}
+	password, err := s.password()
+	if err != nil {
+		return ConnectionView{}, err
+	}
+	if !enabled && s.Delivery != nil {
+		channels = s.Delivery.Channels
+	}
+	s.Delivery = &deliveryPermission{Enabled: enabled, Channels: channels}
+	return saveSealed(s, password)
+}
+
+func saveSealed(s storedConnection, password string) (ConnectionView, error) {
 	source := "file1"
 	if os.Getenv("CRYPTO_SECRET") != "" {
 		source = "env1"
@@ -225,10 +283,14 @@ func SaveConnection(u ConnectionUpdate) (ConnectionView, error) {
 	if err != nil {
 		return ConnectionView{}, ErrConnectionStorage
 	}
-	aad, _ := common.Marshal(u.Connection)
-	sealed := gcm.Seal(nil, nil, []byte(u.Password), aad)
-	raw, err := common.Marshal(storedConnection{Connection: u.Connection, Sealed: source + "." + base64.RawURLEncoding.EncodeToString(sealed)})
-	if err != nil || publishPrivate(connectionFile, raw, true) != nil {
+	aad, err := s.associatedData()
+	if err != nil {
+		return ConnectionView{}, ErrConnectionStorage
+	}
+	sealed := gcm.Seal(nil, nil, []byte(password), aad)
+	s.Sealed = source + "." + base64.RawURLEncoding.EncodeToString(sealed)
+	raw, err := common.Marshal(s)
+	if err != nil || len(raw) > 16384 || publishPrivate(connectionFile, raw, true) != nil {
 		return ConnectionView{}, ErrConnectionStorage
 	}
 	return ConnectionStatus()

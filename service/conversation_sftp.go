@@ -6,10 +6,12 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/internal/monthdelivery"
 	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
@@ -17,17 +19,47 @@ import (
 
 var deliveryConfig atomic.Pointer[monthdelivery.Config]
 var deliveryState atomic.Value
-var deliveryReload = make(chan struct{}, 1)
+var deliveryMu sync.Mutex
+var deliveryRuntime *sftpRuntime
+
+// One owner per process; management operations are serialized. Capture reads
+// an immutable snapshot without taking a lock or consulting the database.
+type sftpRuntime struct {
+	ctx     context.Context
+	drain   <-chan struct{}
+	cancel  context.CancelFunc
+	stopped chan struct{}
+}
 
 // This path is independent of S3 admission and export. The normal channel,
 // global capture and disk/capacity gates still apply in recordConversationLog.
-func attachConversationSFTP(log *model.ConversationLog, s relaycommon.ConversationCaptureSnapshot) {
+func attachConversationSFTP(log *model.ConversationLog, s relaycommon.ConversationCaptureSnapshot, channelType int) {
 	cfg := deliveryConfig.Load()
 	if cfg == nil {
 		return
 	}
 	policy, ok := cfg.Channels[log.ChannelId]
-	if !ok || !slices.Contains(policy.Models, log.UpstreamModelName) {
+	if !ok {
+		return
+	}
+	if cfg.AutoDetect {
+		policy.Platform = monthdelivery.PlatformForModel(log.UpstreamModelName)
+		if policy.Platform == "" {
+			return
+		}
+		switch channelType {
+		case constant.ChannelTypeAzure:
+			policy.Platform = "azure"
+		case constant.ChannelTypeVertexAi:
+			policy.Platform = "vertex"
+		case constant.ChannelTypeAws:
+			if policy.Platform == "anthropic" {
+				policy.Platform = "anthropic_on_aws"
+			} else {
+				policy.Platform = "aws"
+			}
+		}
+	} else if !slices.Contains(policy.Models, log.UpstreamModelName) {
 		return
 	}
 	// Never deliver an internally inferred conversation key (or a user ID)
@@ -51,6 +83,7 @@ func attachConversationSFTP(log *model.ConversationLog, s relaycommon.Conversati
 type ConversationSFTPStatus struct {
 	model.SFTPOverview
 	Connection *monthdelivery.ConnectionView `json:"connection,omitempty"`
+	CanSwitch  bool                          `json:"can_switch"`
 	CanEdit    bool                          `json:"can_edit"`
 	Mode       string                        `json:"mode"`
 	State      string                        `json:"state"`
@@ -59,6 +92,8 @@ type ConversationSFTPStatus struct {
 
 func GetConversationSFTPStatus(ctx context.Context) (ConversationSFTPStatus, error) {
 	data := ConversationSFTPStatus{Mode: "off"}
+	deliveryMu.Lock()
+	data.CanSwitch = common.IsMasterNode && deliveryRuntime != nil && os.Getenv("CONVERSATION_SFTP_CONFIG") == ""
 	data.State, _ = deliveryState.Load().(string)
 	if view, err := monthdelivery.ConnectionStatus(); err == nil {
 		if !view.Saved {
@@ -75,6 +110,7 @@ func GetConversationSFTPStatus(ctx context.Context) (ConversationSFTPStatus, err
 		data.Channels = len(cfg.Channels)
 		scope = cfg.Scope
 	}
+	deliveryMu.Unlock()
 	since := time.Now().In(monthdelivery.Beijing).AddDate(0, 0, -6).Format(monthdelivery.DayLayout)
 	var err error
 	data.SFTPOverview, err = model.SFTPStats(ctx, scope, since)
@@ -92,60 +128,109 @@ func SaveSFTPConnection(u monthdelivery.ConnectionUpdate) (monthdelivery.Connect
 	if (recipient.Host != "" && recipient.Host != strings.TrimSpace(u.Host)) || (recipient.Username != "" && recipient.Username != strings.TrimSpace(u.Username)) {
 		return monthdelivery.ConnectionView{}, ErrRecipientPolicy
 	}
+	deliveryMu.Lock()
+	defer deliveryMu.Unlock()
 	view, err := monthdelivery.SaveConnection(u)
-	if err == nil {
-		select {
-		case deliveryReload <- struct{}{}:
-		default:
-		}
+	if err == nil && deliveryRuntime != nil {
+		deliveryRuntime.reload()
 	}
 	return view, err
 }
 
 var ErrRecipientPolicy = errors.New("SFTP recipient restricted by operator policy")
+var ErrNoSFTPChannels = errors.New("no authorized capture channels available")
+
+// The root switch grants this recipient the set of capture-enabled channels
+// at activation. Never accept channel IDs or model overrides from the client.
+func SetConversationSFTPEnabled(ctx context.Context, enabled bool, revision string) (monthdelivery.ConnectionView, error) {
+	deliveryMu.Lock()
+	defer deliveryMu.Unlock()
+	if !common.IsMasterNode || deliveryRuntime == nil || os.Getenv("CONVERSATION_SFTP_CONFIG") != "" {
+		return monthdelivery.ConnectionView{}, ErrRecipientPolicy
+	}
+	var ids []int
+	if enabled {
+		var err error
+		ids, err = model.SFTPCaptureChannels(ctx)
+		if err != nil {
+			return monthdelivery.ConnectionView{}, err
+		}
+		if len(ids) == 0 {
+			return monthdelivery.ConnectionView{}, ErrNoSFTPChannels
+		}
+	}
+	view, err := monthdelivery.SwitchDelivery(revision, enabled, ids)
+	if err != nil {
+		return monthdelivery.ConnectionView{}, err
+	}
+	if !deliveryRuntime.reload() {
+		return monthdelivery.ConnectionView{}, monthdelivery.ErrConnectionStorage
+	}
+	return view, nil
+}
+
+// Called under deliveryMu. Stop accepting records before cancelling I/O.
+// Wait for the old sender to exit before allowing another to reserve a batch.
+func (r *sftpRuntime) reload() bool {
+	deliveryConfig.Store(nil)
+	if r.cancel != nil {
+		r.cancel()
+		<-r.stopped
+		r.cancel = nil
+	}
+	deliveryState.Store("")
+	cfg, err := monthdelivery.RuntimeConfig(os.Getenv("CONVERSATION_SFTP_CONFIG"))
+	if err != nil {
+		deliveryState.Store("configuration")
+		common.SysError(common.LogText("SFTP delivery disabled: invalid operator configuration"))
+		return false
+	}
+	if cfg == nil {
+		return true
+	}
+	deliveryConfig.Store(cfg)
+	deliveryState.Store("queue")
+	if common.IsMasterNode && cfg.Mode != "queue" {
+		ctx, cancel := context.WithCancel(r.ctx)
+		stopped := make(chan struct{})
+		r.cancel, r.stopped = cancel, stopped
+		deliveryState.Store("idle")
+		go func() {
+			defer close(stopped)
+			runSFTPDelivery(ctx, *cfg, r.drain)
+		}()
+	}
+	return true
+}
 
 func StartConversationSFTP(ctx context.Context, drain <-chan struct{}) <-chan struct{} {
 	done := make(chan struct{})
-	filename := os.Getenv("CONVERSATION_SFTP_CONFIG")
-	if filename == "" || !common.ConversationLogStoreConfigured {
+	deliveryMu.Lock()
+	defer deliveryMu.Unlock()
+	if !common.ConversationLogStoreConfigured || deliveryRuntime != nil {
 		close(done)
 		return done
 	}
-	load := func() *monthdelivery.Config {
-		cfg, err := monthdelivery.LoadConfig(filename)
-		if err != nil {
-			deliveryConfig.Store(nil)
-			deliveryState.Store("configuration")
-			common.SysError(common.LogText("SFTP delivery disabled: invalid operator configuration"))
-			return nil
-		}
-		deliveryConfig.Store(&cfg)
-		deliveryState.Store("queue")
-		return &cfg
-	}
-	first := load()
+	r := &sftpRuntime{ctx: ctx, drain: drain}
+	deliveryRuntime = r
+	r.reload()
 	go func() {
 		defer close(done)
-		for cfg := first; ctx.Err() == nil; cfg = load() {
-			if cfg != nil && common.IsMasterNode && cfg.Mode != "queue" {
-				runSFTPDelivery(ctx, *cfg, drain)
-			} else {
-				select {
-				case <-ctx.Done():
-					return
-				case <-drain:
-					return
-				case <-deliveryReload:
-				}
-			}
-			select {
-			case <-drain:
-				return
-			case <-ctx.Done():
-				return
-			default:
-			}
+		select {
+		case <-ctx.Done():
+		case <-drain:
 		}
+		deliveryMu.Lock()
+		defer deliveryMu.Unlock()
+		deliveryConfig.Store(nil)
+		if r.cancel != nil {
+			// Normal process shutdown drains the current file. Parent context
+			// cancellation still interrupts it at the shutdown deadline.
+			<-r.stopped
+			r.cancel()
+		}
+		deliveryRuntime = nil
+		deliveryState.Store("")
 	}()
 	return done
 }
@@ -285,7 +370,7 @@ func runSFTPDelivery(ctx context.Context, cfg monthdelivery.Config, drain <-chan
 	defer closeRemote()
 	for ctx.Err() == nil {
 		select {
-		case <-deliveryReload:
+		case <-ctx.Done():
 			return
 		case <-drain:
 			return
@@ -331,7 +416,7 @@ func runSFTPDelivery(ctx context.Context, cfg monthdelivery.Config, drain <-chan
 				state = "unconfirmed"
 			default:
 				select {
-				case <-deliveryReload:
+				case <-ctx.Done():
 					a.Remove()
 					return
 				case <-drain:
@@ -354,6 +439,9 @@ func runSFTPDelivery(ctx context.Context, cfg monthdelivery.Config, drain <-chan
 			}
 		}
 		closeRemote()
+		if ctx.Err() != nil {
+			return
+		}
 		delay := time.Minute
 		if err != nil {
 			if state == "" {
@@ -363,11 +451,15 @@ func runSFTPDelivery(ctx context.Context, cfg monthdelivery.Config, drain <-chan
 			common.SysError(common.LogText("SFTP delivery paused: %s", state))
 			delay = 2 * time.Minute
 		}
+		var wake <-chan struct{}
+		if state == "idle" {
+			wake = model.SFTPQueueChanges()
+		}
 		deliveryState.Store(state)
 		select {
+		case <-wake:
+			continue
 		case <-ctx.Done():
-			return
-		case <-deliveryReload:
 			return
 		case <-drain:
 			return

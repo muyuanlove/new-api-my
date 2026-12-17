@@ -23,6 +23,7 @@ import {
   Button,
   Card,
   Input,
+  Switch,
   Tag,
   Typography,
 } from '@douyinfe/semi-ui';
@@ -80,7 +81,14 @@ const labels = {
   oversize: 'Single request over 100 MiB',
 };
 
-function SFTPConnection({ current, editable, onSaved }) {
+function SFTPConnection({
+  current,
+  editable,
+  onSaved,
+  canSwitch,
+  enabled,
+  refresh,
+}) {
   const { t } = useTranslation();
   const id = React.useId();
   const [draft, setDraft] = React.useState(null);
@@ -91,22 +99,52 @@ function SFTPConnection({ current, editable, onSaved }) {
     values.host.trim() !== current.host ||
     values.username.trim() !== current.username;
   const stale = values.revision !== current.revision;
-  const secure = window.location.protocol === 'https:';
-  const disabled = busy || !editable || !secure;
+  const disabled = Boolean(busy) || !editable;
+  const needsSave =
+    !current.password_saved || changed || Boolean(values.password);
+  const switchDisabled =
+    disabled || !canSwitch || (!enabled && (needsSave || stale));
   const issue = {
     SFTP_LOGIN: t('Sign in again before saving SFTP settings.'),
     SFTP_POLICY: t('The server policy restricts the SFTP address or username.'),
     SFTP_STALE: t('Settings changed. Reload this page before saving.'),
     SFTP_INVALID: t('Check the server address, username and password.'),
-    SFTP_ORIGIN: t('Use the HTTPS console to save credentials.'),
+    SFTP_CHANNELS: t(
+      'Enable capture on at least one authorized channel first.',
+    ),
   };
   const edit = (key, value) => {
     setNotice('');
     setDraft({ ...values, password: '', [key]: value });
   };
+  const toggle = async (value) => {
+    if (switchDisabled) return;
+    setBusy('switch');
+    setNotice('');
+    try {
+      const { data } = await API.put(
+        '/api/conversation_logs/sftp/enabled',
+        { enabled: value, revision: current.revision },
+        { headers: { 'X-SFTP-Action': 'save' }, skipErrorHandler: true },
+      );
+      if (!data?.success || !data.data?.revision) throw new Error();
+      setDraft((prev) =>
+        prev && prev.revision === current.revision
+          ? { ...prev, revision: data.data.revision, password: '' }
+          : prev,
+      );
+      onSaved(data.data, value);
+    } catch (error) {
+      const code = error.response?.data?.code;
+      setNotice(Object.hasOwn(issue, code) ? code : 'failed');
+      refresh();
+    } finally {
+      setBusy(false);
+    }
+  };
   const save = async () => {
     if (disabled || stale || !draft) return;
-    setBusy(true);
+    setBusy('save');
     setNotice('');
     try {
       const {
@@ -146,8 +184,7 @@ function SFTPConnection({ current, editable, onSaved }) {
     }
   };
   let warning = '';
-  if (!secure) warning = issue.SFTP_ORIGIN;
-  else if (!editable) warning = t('Edit SFTP settings on the primary server.');
+  if (!editable) warning = t('Edit SFTP settings on the primary server.');
   else if (stale) warning = issue.SFTP_STALE;
   else if (notice && notice !== 'saved')
     warning = issue[notice] || t('Could not save SFTP settings.');
@@ -160,6 +197,29 @@ function SFTPConnection({ current, editable, onSaved }) {
   return (
     <Card className='!rounded-2xl min-w-0' bodyStyle={{ padding: 16 }}>
       <section aria-label={t('SFTP connection')} className='space-y-3'>
+        <div className='space-y-1'>
+          <div className='flex flex-wrap items-center gap-3'>
+            <Switch
+              aria-label={t('Enable SFTP delivery')}
+              checked={enabled}
+              loading={busy === 'switch'}
+              disabled={switchDisabled}
+              checkedText={t('开')}
+              uncheckedText={t('关')}
+              onChange={toggle}
+            />
+            <Text strong>{t('Enable SFTP delivery')}</Text>
+          </div>
+          <Text type='secondary'>
+            {editable && !canSwitch
+              ? t('Delivery is controlled by the server policy.')
+              : !enabled && needsSave
+                ? t('Save the connection before enabling delivery.')
+                : t(
+                    'Enable to authorize all current capture channels for automatic delivery. Turning it off keeps the queue.',
+                  )}
+          </Text>
+        </div>
         {[
           ['host', t('Server address')],
           ['port', t('Port')],
@@ -208,7 +268,7 @@ function SFTPConnection({ current, editable, onSaved }) {
           <Button
             theme='solid'
             type='primary'
-            loading={busy}
+            loading={busy === 'save'}
             disabled={disabled || stale || !valid}
             onClick={save}
           >
@@ -325,8 +385,17 @@ export default function SFTPDelivery({ active }) {
             <SFTPConnection
               current={stats.connection}
               editable={stats.can_edit}
-              onSaved={(connection) => {
-                setStats((prev) => ({ ...prev, connection }));
+              canSwitch={stats.can_switch}
+              enabled={stats.mode !== 'off'}
+              refresh={refresh}
+              onSaved={(connection, enabled) => {
+                setStats((prev) => ({
+                  ...prev,
+                  connection,
+                  ...(typeof enabled === 'boolean'
+                    ? { mode: enabled ? 'automatic' : 'off', state: '' }
+                    : {}),
+                }));
                 refresh();
               }}
             />
@@ -349,15 +418,6 @@ export default function SFTPDelivery({ active }) {
                 'GPT, Claude and Gemini · At least two user turns and one matched tool result. Automatic masking is only a first pass.',
               )}
             </Text>
-          )}
-          {stats.mode === 'off' && (
-            <Banner
-              type='info'
-              closeIcon={null}
-              description={t(
-                'Configure CONVERSATION_SFTP_CONFIG on the server to enable delivery.',
-              )}
-            />
           )}
           <div className='grid grid-cols-2 gap-3 md:grid-cols-4'>
             {[

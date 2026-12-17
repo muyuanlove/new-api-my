@@ -453,7 +453,7 @@ func RecordConversationLogAfterConsume(ctx *gin.Context, relayInfo *relaycommon.
 	// Only authenticated user traffic, never internal channel checks. The
 	// channel allowlist still has to identify authorized, real-user sources.
 	if log.UserId > 0 && !relayInfo.IsChannelTest && !relayInfo.IsPlayground {
-		attachConversationSFTP(log, snapshot)
+		attachConversationSFTP(log, snapshot, relayInfo.ChannelType)
 	}
 	recordConversationLog(ctx, log)
 }

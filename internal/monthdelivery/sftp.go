@@ -40,6 +40,7 @@ type Config struct {
 	Fingerprint  string         `json:"host_key_sha256"`
 	Channels     map[int]Policy `json:"channels"`
 	Scope        string         `json:"-"`
+	AutoDetect   bool           `json:"-"`
 }
 
 func LoadConfig(filename string) (Config, error) {
@@ -86,6 +87,47 @@ func LoadConfig(filename string) (Config, error) {
 			return Config{}, errors.New("missing SFTP pin or secret file")
 		}
 	}
+	c.assignScope()
+	return c, nil
+}
+
+// This is the verified month receiver's public Ed25519 host-key fingerprint.
+// It is not a login secret. Never trust a key supplied by the settings form.
+const receiverFingerprint = "SHA256:IJqTlOT59lzmOCTIAlawpu9Gq3JjBxqpAgM4RJQ21po"
+
+// RuntimeConfig leaves legacy operator policies intact. With no operator
+// file, a saved connection alone does not grant delivery permission.
+func RuntimeConfig(filename string) (*Config, error) {
+	if filename != "" {
+		cfg, err := LoadConfig(filename)
+		if err != nil {
+			return nil, err
+		}
+		return &cfg, nil
+	}
+	s, _, err := readConnection()
+	if err != nil || s.Delivery == nil || !s.Delivery.Enabled {
+		return nil, err
+	}
+	if _, err = s.password(); err != nil {
+		return nil, err
+	}
+	if len(s.Delivery.Channels) == 0 {
+		return nil, ErrConnection
+	}
+	c := Config{dashboard: &s, Mode: "automatic", Host: s.Host, Username: s.Username,
+		Fingerprint: receiverFingerprint, AutoDetect: true, Channels: make(map[int]Policy, len(s.Delivery.Channels))}
+	for _, id := range s.Delivery.Channels {
+		if id <= 0 {
+			return nil, ErrConnection
+		}
+		c.Channels[id] = Policy{}
+	}
+	c.assignScope()
+	return &c, nil
+}
+
+func (c *Config) assignScope() {
 	// Changes to the recipient or authorized data set quarantine old items.
 	// Password rotation, pilot approval and pin renewal do not change ownership.
 	ids := make([]int, 0, len(c.Channels))
@@ -103,7 +145,6 @@ func LoadConfig(filename string) (Config, error) {
 		fmt.Fprintf(h, "%d %q %q\n", id, p.Platform, p.Models)
 	}
 	c.Scope = hex.EncodeToString(h.Sum(nil))
-	return c, nil
 }
 
 type Remote struct {
@@ -171,6 +212,10 @@ func (c Config) connect(ctx context.Context, conn net.Conn, addr string) (*Remot
 			}
 			return string(password), nil
 		})},
+	}
+	if c.AutoDetect {
+		// Prefer exactly the verified algorithm even on multi-key servers.
+		cfg.HostKeyAlgorithms = []string{ssh.KeyAlgoED25519}
 	}
 	cc, ch, req, err := ssh.NewClientConn(conn, addr, cfg)
 	if err != nil {

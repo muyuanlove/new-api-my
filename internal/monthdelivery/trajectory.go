@@ -38,6 +38,20 @@ func currentFamily(model string) family {
 	return ""
 }
 
+// PlatformForModel runs on the resolved upstream model, never a client alias.
+// A mixed channel can deliver several model families.
+func PlatformForModel(model string) string {
+	switch currentFamily(model) {
+	case ty1:
+		return "openai"
+	case ty2:
+		return "anthropic"
+	case gemini:
+		return "ai_studio"
+	}
+	return ""
+}
+
 type object = map[string]any
 
 func asObject(v any) object { o, _ := v.(object); return o }

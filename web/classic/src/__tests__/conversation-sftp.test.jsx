@@ -54,12 +54,20 @@ test('only the active SFTP tab loads receipts; disabled mode explains setup', as
   const paths = [];
   api.defaults.adapter = async (config) => {
     paths.push(config.url);
-    return reply(config, { mode: 'off' });
+    return reply(config, {
+      mode: 'off',
+      can_switch: true,
+      can_edit: true,
+      connection: { ...connection, password_saved: false },
+    });
   };
   const view = render(<SFTPDelivery active={false} />);
   expect(paths).toEqual([]);
   view.rerender(<SFTPDelivery active />);
-  expect(await screen.findByText(/CONVERSATION_SFTP_CONFIG/)).toBeTruthy();
+  expect(
+    await screen.findByText('Save the connection before enabling delivery.'),
+  ).toBeTruthy();
+  expect(screen.getByLabelText('Enable SFTP delivery').disabled).toBe(true);
   expect(paths).toEqual(['/api/conversation_logs/sftp']);
   expect(screen.getByText('No packages yet')).toBeTruthy();
   expect(screen.getByText('No preflight rejects')).toBeTruthy();
@@ -138,47 +146,50 @@ const connection = {
 function tls() {
   vi.stubGlobal('location', new URL('https://console.example.org/'));
 }
-test('seven connection fields save only connection data and discard the password after success', async () => {
-  tls();
-  let saved = connection;
-  let body;
-  api.defaults.adapter = async (config) => {
-    if (config.method === 'put') {
-      body = JSON.parse(config.data);
-      saved = { ...connection, username: body.username, revision: 'b' };
-      return { ...reply(config, {}), data: { success: true, data: saved } };
-    }
-    return reply(config, { can_edit: true, connection: saved, mode: 'off' });
-  };
-  render(<SFTPDelivery active />);
-  const user = await screen.findByLabelText('Username');
-  const pw = screen.getByLabelText('Password');
-  expect(pw.value).toBe('');
-  expect(pw.type).toBe('password');
-  expect(screen.getByLabelText('Server address').value).toBe(connection.host);
-  for (const label of ['22', 'SFTP', '/upload', 'month'])
-    expect(screen.getByText(label)).toBeTruthy();
-  const save = screen.getByRole('button', { name: 'Save SFTP settings' });
-  fireEvent.change(pw, { target: { value: 'temporary' } });
-  fireEvent.change(user, { target: { value: 'newuser' } });
-  expect(pw.value).toBe('');
-  expect(save.disabled).toBe(true);
-  fireEvent.change(pw, { target: { value: 'test-only' } });
-  fireEvent.click(save);
-  expect(await screen.findByText('SFTP connection saved.')).toBeTruthy();
-  expect(body).toEqual({
-    host: connection.host,
-    username: 'newuser',
-    password: 'test-only',
-    revision: 'a',
-    port: 22,
-    protocol: 'SFTP',
-    directory: '/upload',
-    provider_code: 'month',
-  });
-  expect(pw.value).toBe('');
-  expect(save.disabled).toBe(true);
-});
+test.each(['http', 'https'])(
+  'save connection data over %s and discard the password after success',
+  async (scheme) => {
+    vi.stubGlobal('location', new URL(`${scheme}://console.example.org/`));
+    let saved = connection;
+    let body;
+    api.defaults.adapter = async (config) => {
+      if (config.method === 'put') {
+        body = JSON.parse(config.data);
+        saved = { ...connection, username: body.username, revision: 'b' };
+        return { ...reply(config, {}), data: { success: true, data: saved } };
+      }
+      return reply(config, { can_edit: true, connection: saved, mode: 'off' });
+    };
+    render(<SFTPDelivery active />);
+    const user = await screen.findByLabelText('Username');
+    const pw = screen.getByLabelText('Password');
+    expect(pw.value).toBe('');
+    expect(pw.type).toBe('password');
+    expect(screen.getByLabelText('Server address').value).toBe(connection.host);
+    for (const label of ['22', 'SFTP', '/upload', 'month'])
+      expect(screen.getByText(label)).toBeTruthy();
+    const save = screen.getByRole('button', { name: 'Save SFTP settings' });
+    fireEvent.change(pw, { target: { value: 'temporary' } });
+    fireEvent.change(user, { target: { value: 'newuser' } });
+    expect(pw.value).toBe('');
+    expect(save.disabled).toBe(true);
+    fireEvent.change(pw, { target: { value: 'test-only' } });
+    fireEvent.click(save);
+    expect(await screen.findByText('SFTP connection saved.')).toBeTruthy();
+    expect(body).toEqual({
+      host: connection.host,
+      username: 'newuser',
+      password: 'test-only',
+      revision: 'a',
+      port: 22,
+      protocol: 'SFTP',
+      directory: '/upload',
+      provider_code: 'month',
+    });
+    expect(pw.value).toBe('');
+    expect(save.disabled).toBe(true);
+  },
+);
 test('failed save clears the secret without echoing errors or losing the address', async () => {
   tls();
   api.defaults.adapter = async (config) => {
@@ -194,7 +205,7 @@ test('failed save clears the secret without echoing errors or losing the address
   expect(pw.value).toBe('');
   expect(screen.getByLabelText('Username').value).toBe('demo');
 });
-test('no secrets on HTTP and no stale edits after background refresh', async () => {
+test('no stale edits after background refresh', async () => {
   let rev = 'a';
   api.defaults.adapter = async (config) =>
     reply(config, {
@@ -202,9 +213,6 @@ test('no secrets on HTTP and no stale edits after background refresh', async () 
       can_edit: true,
       connection: { ...connection, revision: rev },
     });
-  const view = render(<SFTPDelivery active />);
-  expect((await screen.findByLabelText('Password')).disabled).toBe(true);
-  view.unmount();
   tls();
   render(<SFTPDelivery active />);
   fireEvent.change(await screen.findByLabelText('Username'), {
@@ -221,4 +229,66 @@ test('no secrets on HTTP and no stale edits after background refresh', async () 
   expect(
     screen.getByRole('button', { name: 'Save SFTP settings' }).disabled,
   ).toBe(true);
+});
+
+test('the delivery switch immediately starts automatic mode and stops without sending credentials', async () => {
+  let mode = 'off';
+  let revision = 'a';
+  const sent = [];
+  api.defaults.adapter = async (config) => {
+    if (config.method === 'put') {
+      sent.push({ url: config.url, body: JSON.parse(config.data) });
+      mode = mode === 'off' ? 'automatic' : 'off';
+      revision = mode === 'off' ? 'c' : 'b';
+      return {
+        ...reply(config, {}),
+        data: { success: true, data: { ...connection, revision } },
+      };
+    }
+    return reply(config, {
+      mode,
+      can_switch: true,
+      can_edit: true,
+      connection: { ...connection, revision },
+    });
+  };
+  render(<SFTPDelivery active />);
+  const toggle = await screen.findByLabelText('Enable SFTP delivery');
+  fireEvent.click(toggle);
+  expect(await screen.findByText('Automatic delivery')).toBeTruthy();
+  fireEvent.click(toggle);
+  expect(await screen.findByText('Off')).toBeTruthy();
+  expect(sent).toEqual([
+    {
+      url: '/api/conversation_logs/sftp/enabled',
+      body: { enabled: true, revision: 'a' },
+    },
+    {
+      url: '/api/conversation_logs/sftp/enabled',
+      body: { enabled: false, revision: 'b' },
+    },
+  ]);
+  expect(screen.getByLabelText('Password').value).toBe('');
+});
+
+test('failed activation keeps the switch off and reports the missing channels', async () => {
+  api.defaults.adapter = async (config) => {
+    if (config.method === 'put')
+      throw { response: { data: { code: 'SFTP_CHANNELS' } } };
+    return reply(config, {
+      mode: 'off',
+      can_edit: true,
+      can_switch: true,
+      connection,
+    });
+  };
+  render(<SFTPDelivery active />);
+  fireEvent.click(await screen.findByLabelText('Enable SFTP delivery'));
+  expect(
+    await screen.findByText(
+      'Enable capture on at least one authorized channel first.',
+    ),
+  ).toBeTruthy();
+  expect(screen.getByText('Off')).toBeTruthy();
+  expect(screen.queryByText('Automatic delivery')).toBeNull();
 });

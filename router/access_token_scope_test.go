@@ -118,6 +118,7 @@ func TestConversationManagementOnlyAllowsDashboardSessions(t *testing.T) {
 		{http.MethodGet, "/api/conversation_logs/daily_stats"},
 		{http.MethodGet, "/api/conversation_logs/sftp"},
 		{http.MethodPut, "/api/conversation_logs/sftp/connection"},
+		{http.MethodPut, "/api/conversation_logs/sftp/enabled"},
 	} {
 		t.Run(route.path, func(t *testing.T) {
 			rule, ok := middleware.AccessTokenRouteRule(route.method + " " + route.path)
@@ -148,7 +149,7 @@ func TestConversationDailyStatsDashboardAccess(t *testing.T) {
 		common.ConversationLogStoreConfigured, common.SessionSecret = configured, secret
 	})
 	common.SessionSecret = "daily-stats-test-only"
-	require.NoError(t, model.DB.AutoMigrate(&model.UserSession{}, &model.AuditLog{}, &model.ConversationDailyVolume{}, &model.ConversationLog{}, &model.ConversationExportJob{}, &model.ConversationS3UploadLog{}, &model.ConversationSFTPItem{}, &model.ConversationSFTPBatch{}, &model.ConversationSFTPReject{}))
+	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}, &model.UserSession{}, &model.AuditLog{}, &model.ConversationDailyVolume{}, &model.ConversationLog{}, &model.ConversationExportJob{}, &model.ConversationS3UploadLog{}, &model.ConversationSFTPItem{}, &model.ConversationSFTPBatch{}, &model.ConversationSFTPReject{}))
 	now := common.GetTimestamp()
 	require.NoError(t, model.DB.Create(&model.ConversationDailyVolume{CaptureSince: now - 60}).Error)
 	require.NoError(t, model.CreateConversationLog(&model.ConversationLog{CreatedAt: now, StorageBytes: 123, RequestBody: "private-message"}))
@@ -180,33 +181,38 @@ func TestConversationDailyStatsDashboardAccess(t *testing.T) {
 			engine.ServeHTTP(sftpResp, sftpReq)
 			require.Equal(t, tc.want, sftpResp.Code)
 			const payload = `{"host":"files.example.org","port":22,"protocol":"SFTP","username":"demo","password":"unit-only-value","directory":"/upload","provider_code":"month","revision":"initial"}`
-			put := func(url, origin, body string) *httptest.ResponseRecorder {
-				r := httptest.NewRequest(http.MethodPut, url+"/api/conversation_logs/sftp/connection", strings.NewReader(body))
+			update := func(url, origin, body, path string) *httptest.ResponseRecorder {
+				r := httptest.NewRequest(http.MethodPut, url+"/api/conversation_logs/sftp/"+path, strings.NewReader(body))
 				r.Header.Set("Authorization", "Bearer "+bundle.AccessToken)
 				r.Header.Set("Origin", origin)
 				r.Header.Set("Content-Type", "application/json")
 				r.Header.Set("X-SFTP-Action", "save")
-				r.Header.Set("X-Forwarded-Proto", "https")
 				rec := httptest.NewRecorder()
 				engine.ServeHTTP(rec, r)
 				assert.NotContains(t, rec.Body.String(), "unit-only-value")
 				assert.NotContains(t, rec.Body.String(), "sealed")
 				return rec
 			}
+			put := func(url, origin, body string) *httptest.ResponseRecorder {
+				return update(url, origin, body, "connection")
+			}
 			const endpoint = "https://console.example.org"
+			toggle := func(body string) *httptest.ResponseRecorder { return update(endpoint, endpoint, body, "enabled") }
 			if tc.want != http.StatusOK {
 				require.Equal(t, tc.want, put(endpoint, endpoint, payload).Code)
+				require.Equal(t, tc.want, toggle(`{"enabled":true,"revision":"initial"}`).Code)
 			}
 			if tc.want == http.StatusOK {
 				common.IsMasterNode = false
 				require.Equal(t, http.StatusForbidden, put(endpoint, endpoint, payload).Code)
 				common.IsMasterNode = true
 				require.Equal(t, http.StatusForbidden, put(endpoint, "https://other.example.org", payload).Code)
-				require.Equal(t, http.StatusForbidden, put("http://console.example.org", endpoint, payload).Code)
-				t.Setenv("TRUSTED_PROXIES", "192.0.2.0/24")
+				const plain = "http://console.example.org:8080"
+				require.Equal(t, http.StatusForbidden, put(plain, "http://console.example.org:8081", payload).Code)
+				require.Equal(t, http.StatusForbidden, put(plain, "", payload).Code)
 				require.Equal(t, http.StatusBadRequest, put("http://console.example.org", endpoint, strings.Replace(payload, "month", "other", 1)).Code)
 				require.Equal(t, http.StatusBadRequest, put(endpoint, endpoint, strings.Replace(payload, "month", "other", 1)).Code)
-				saved := put(endpoint, endpoint, payload)
+				saved := put(plain, plain, payload)
 				require.Equal(t, http.StatusOK, saved.Code, saved.Body.String())
 				assert.Contains(t, saved.Body.String(), `"password_saved":true`)
 				assert.Equal(t, "no-store", saved.Header().Get("Cache-Control"))
@@ -217,10 +223,41 @@ func TestConversationDailyStatsDashboardAccess(t *testing.T) {
 				assert.Contains(t, read.Body.String(), `"host":"files.example.org"`)
 				assert.NotContains(t, read.Body.String(), "unit-only-value")
 				assert.NotContains(t, read.Body.String(), "sealed")
+				drain := make(chan struct{})
+				done := service.StartConversationSFTP(t.Context(), drain)
+				defer func() { close(drain); <-done }()
+				var output struct {
+					Data struct {
+						Revision string `json:"revision"`
+					} `json:"data"`
+				}
+				require.NoError(t, common.Unmarshal(saved.Body.Bytes(), &output))
+				require.NotEmpty(t, output.Data.Revision)
+				on := `{"enabled":true,"revision":"` + output.Data.Revision + `"}`
+				require.Equal(t, http.StatusBadRequest, toggle(`{"enabled":true,"enabled":false,"revision":"a"}`).Code)
+				require.Equal(t, http.StatusBadRequest, toggle(`{"enabled":true,"channels":[8],"revision":"a"}`).Code)
+				require.Equal(t, http.StatusForbidden, update(endpoint, "https://other.example.org", on, "enabled").Code)
+				require.Equal(t, http.StatusConflict, toggle(on).Code)
+				require.NoError(t, model.DB.Create(&model.Channel{Id: 7, Status: common.ChannelStatusEnabled, OtherSettings: `{"conversation_log_enabled":true}`}).Error)
+				enabled := toggle(on)
+				require.Equal(t, http.StatusOK, enabled.Code, enabled.Body.String())
+				assert.NotContains(t, enabled.Body.String(), "unit-only-value")
+				require.NoError(t, common.Unmarshal(enabled.Body.Bytes(), &output))
+				status, err := service.GetConversationSFTPStatus(t.Context())
+				require.NoError(t, err)
+				assert.True(t, status.CanSwitch)
+				assert.Equal(t, "automatic", status.Mode)
+				require.Equal(t, http.StatusConflict, toggle(on).Code)
+				off := `{"enabled":false,"revision":"` + output.Data.Revision + `"}`
+				require.Equal(t, http.StatusOK, toggle(off).Code)
+				status, err = service.GetConversationSFTPStatus(t.Context())
+				require.NoError(t, err)
+				assert.Equal(t, "off", status.Mode)
 				require.NoError(t, model.DB.Model(&model.UserSession{}).Where("user_id = ?", user.Id).Update("created_at", now-901).Error)
 				expired := put(endpoint, endpoint, payload)
 				require.Equal(t, http.StatusForbidden, expired.Code)
 				assert.Contains(t, expired.Body.String(), "SFTP_LOGIN")
+				assert.Equal(t, http.StatusForbidden, toggle(on).Code)
 				assert.Equal(t, "no-store", sftpResp.Header().Get("Cache-Control"))
 				assert.Contains(t, sftpResp.Body.String(), `"mode":"off"`)
 				assert.NotContains(t, sftpResp.Body.String(), "private-")

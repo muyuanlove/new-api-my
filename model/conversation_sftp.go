@@ -7,10 +7,17 @@ import (
 	"slices"
 	"time"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/internal/monthdelivery"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
+
+// Only a hint: the durable outbox, not this coalescing process-local signal,
+// is the source of truth. Polling still covers captures from other nodes.
+var sftpQueueChanged = make(chan struct{}, 1)
+
+func SFTPQueueChanges() <-chan struct{} { return sftpQueueChanged }
 
 // Independent of source partitions and S3. After successful publication only
 // the request digest and batch receipt are required for deduplication.
@@ -347,4 +354,25 @@ func SFTPStats(ctx context.Context, scope string, since string) (SFTPOverview, e
 	}
 	err := db.Where("day >= ?", since).Order("day DESC, rejected DESC").Find(&result.Rejects).Error
 	return result, err
+}
+
+// SFTPCaptureChannels reads only the root-controlled capture flag and ID.
+// Never load credentials, write back malformed settings or use SQL JSON
+// operations that differ between SQLite, MySQL and PostgreSQL.
+func SFTPCaptureChannels(ctx context.Context) ([]int, error) {
+	var channels []Channel
+	err := DB.WithContext(ctx).Select("id", "settings").Where("status = ?", common.ChannelStatusEnabled).Order("id ASC").Find(&channels).Error
+	if err != nil {
+		return nil, err
+	}
+	var ids []int
+	for _, ch := range channels {
+		var flags struct {
+			Capture bool `json:"conversation_log_enabled"`
+		}
+		if ch.Id > 0 && common.UnmarshalJsonStr(ch.OtherSettings, &flags) == nil && flags.Capture {
+			ids = append(ids, ch.Id)
+		}
+	}
+	return ids, nil
 }

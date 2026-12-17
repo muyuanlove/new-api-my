@@ -410,6 +410,24 @@ func TestDeliveryPinnedSFTP(t *testing.T) {
 		require.NoError(t, err)
 		client.Close()
 		assert.EqualValues(t, 2, authentications.Load())
+
+		view, err := ConnectionStatus()
+		require.NoError(t, err)
+		_, err = SwitchDelivery(view.Revision, true, []int{1})
+		require.NoError(t, err)
+		direct, err := RuntimeConfig("")
+		require.NoError(t, err)
+		require.NotNil(t, direct)
+		require.Equal(t, "automatic", direct.Mode)
+		// The production pin must reject this ephemeral local host before auth.
+		_, err = connect(*direct)
+		require.Error(t, err)
+		assert.EqualValues(t, 2, authentications.Load())
+		direct.Fingerprint = cfg.Fingerprint
+		client, err = connect(*direct)
+		require.NoError(t, err)
+		client.Close()
+		assert.EqualValues(t, 3, authentications.Load())
 	})
 	require.NoError(t, remote.client.Mkdir("/upload"))
 	const day = "2026-12-18"
@@ -877,4 +895,35 @@ func TestDeliveryConnectionStorage(t *testing.T) {
 	for _, addr := range []string{"127.0.0.1:22", "169.254.169.254:22", "10.0.0.1:22", "[::1]:22", "[::ffff:192.168.1.1]:22", "100.64.0.1:22", "192.0.2.1:23"} {
 		assert.Error(t, publicSFTPDestination(t.Context(), "tcp", addr, nil))
 	}
+}
+
+func TestDeliverySwitchBoundToCredential(t *testing.T) {
+	t.Chdir(t.TempDir())
+	t.Setenv("CRYPTO_SECRET", rand.Text())
+	_, err := SwitchDelivery("initial", true, []int{1})
+	require.ErrorIs(t, err, ErrConnection)
+	u := ConnectionUpdate{Connection: connectionDefaults(), Password: rand.Text(), Revision: "initial"}
+	u.Username = "demo"
+	u.Host = "files.example.invalid"
+	v, err := SaveConnection(u)
+	require.NoError(t, err)
+	on, err := SwitchDelivery(v.Revision, true, []int{7})
+	require.NoError(t, err)
+	_, err = SwitchDelivery(v.Revision, false, nil)
+	require.ErrorIs(t, err, ErrStaleConnection)
+	cfg, err := RuntimeConfig("")
+	require.NoError(t, err)
+	require.Contains(t, cfg.Channels, 7)
+	_, err = SwitchDelivery(on.Revision, false, nil)
+	require.NoError(t, err)
+	stored, _, err := readConnection()
+	require.NoError(t, err)
+	stored.Delivery.Enabled = true
+	stored.Delivery.Channels = []int{9}
+	raw, err := common.Marshal(stored)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(connectionFile, raw, 0600))
+	cfg, err = RuntimeConfig("")
+	require.ErrorIs(t, err, ErrConnectionStorage)
+	require.Nil(t, cfg)
 }
