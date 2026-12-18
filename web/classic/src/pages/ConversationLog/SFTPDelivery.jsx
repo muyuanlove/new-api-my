@@ -23,6 +23,7 @@ import {
   Button,
   Card,
   Input,
+  Progress,
   Switch,
   Tag,
   Typography,
@@ -50,6 +51,7 @@ const labels = {
   packing_failed: 'Packaging failed',
   upload_failed: 'SFTP transfer failed',
   idle: 'Idle',
+  collecting: 'Collecting records',
   packing: 'Packing',
   uploading: 'Uploading',
   ready: 'Ready',
@@ -298,6 +300,17 @@ export default function SFTPDelivery({ active }) {
     '/api/conversation_logs/sftp',
   );
   const value = (n) => formatNumber(n, locale);
+  const bytes = (n) => formatBytes(n, { iec: true, locale });
+  const pack = stats?.current_package;
+  const today = stats?.today;
+  const lastUpload = today?.last_sent_at
+    ? new Intl.DateTimeFormat(locale, {
+        dateStyle: 'short',
+        timeStyle: 'medium',
+        timeZone: 'Asia/Shanghai',
+        hourCycle: 'h23',
+      }).format(today.last_sent_at * 1000)
+    : '—';
   const label = (k) => (labels[k] ? t(labels[k]) : '—');
   const problem = [
     'configuration',
@@ -333,7 +346,7 @@ export default function SFTPDelivery({ active }) {
     {
       title: t('Size'),
       dataIndex: 'size',
-      render: (size) => formatBytes(size, { iec: true, locale }),
+      render: bytes,
     },
     {
       title: t('Status'),
@@ -419,12 +432,50 @@ export default function SFTPDelivery({ active }) {
               )}
             </Text>
           )}
+          {stats.mode === 'automatic' && pack?.target_bytes > 0 && (
+            <Card className='!rounded-2xl' bodyStyle={{ padding: 16 }}>
+              <div className='flex flex-wrap items-baseline justify-between gap-2'>
+                <Text strong>{t('Current package')}</Text>
+                <div className='flex flex-wrap items-baseline gap-3 tabular-nums'>
+                  <Text type='secondary'>
+                    {t('{{value}} records', { value: value(pack.records) })}
+                  </Text>
+                  <Text strong>
+                    {bytes(pack.bytes)} / {bytes(pack.target_bytes)}
+                  </Text>
+                </div>
+              </div>
+              <div aria-hidden='true' className='my-2'>
+                <Progress
+                  percent={Math.min(
+                    100,
+                    (pack.bytes / pack.target_bytes) * 100,
+                  )}
+                  strokeWidth={6}
+                  showInfo={false}
+                />
+              </div>
+              <Text type='secondary' size='small'>
+                {t(
+                  'Upload at the target size or at 00:00 Beijing time. Maximum: 100 MiB per package.',
+                )}
+              </Text>
+            </Card>
+          )}
           <div className='grid grid-cols-2 gap-3 md:grid-cols-4'>
             {[
-              [t('Authorized channels'), stats.channels],
-              [t('Queued records'), stats.pending],
-              [t('Held records'), stats.held],
-              [t('Returned packages'), stats.returned],
+              [t('Authorized channels'), value(stats.channels)],
+              [t('Queued records'), value(stats.pending)],
+              [t('Held records'), value(stats.held)],
+              [t('Returned packages'), value(stats.returned)],
+              ...(today
+                ? [
+                    [t('Qualified today'), value(today.qualified)],
+                    [t('Packages uploaded today'), value(today.packages)],
+                    [t('Records uploaded today'), value(today.records)],
+                    [t('Uploaded size today'), bytes(today.bytes)],
+                  ]
+                : []),
             ].map(([title, n]) => (
               <Card
                 key={title}
@@ -432,12 +483,15 @@ export default function SFTPDelivery({ active }) {
                 bodyStyle={{ padding: 16 }}
               >
                 <Text type='secondary'>{title}</Text>
-                <div className='text-2xl font-semibold tabular-nums'>
-                  {value(n)}
-                </div>
+                <div className='text-2xl font-semibold tabular-nums'>{n}</div>
               </Card>
             ))}
           </div>
+          {today && (
+            <Text type='secondary' className='block tabular-nums'>
+              {t('Last successful upload (UTC+8)')}: {lastUpload}
+            </Text>
+          )}
           {stats.returned > 0 && (
             <Banner
               type='warning'

@@ -72,6 +72,55 @@ test('only the active SFTP tab loads receipts; disabled mode explains setup', as
   expect(screen.getByText('No packages yet')).toBeTruthy();
   expect(screen.getByText('No preflight rejects')).toBeTruthy();
 });
+test('automatic delivery distinguishes the open package from successful uploads', async () => {
+  api.defaults.adapter = async (config) =>
+    reply(config, {
+      mode: 'automatic',
+      state: 'collecting',
+      pending: 901,
+      current_package: {
+        bytes: 63.5 * 1024 ** 2,
+        target_bytes: 92 * 1024 ** 2,
+        records: 901,
+      },
+      today: {
+        qualified: 901,
+        packages: 2,
+        records: 582,
+        bytes: 126 * 1024 ** 2,
+        last_sent_at: Date.parse('2026-12-17T16:00:00Z') / 1000,
+      },
+    });
+  render(<SFTPDelivery active />);
+  expect(await screen.findByText('Collecting records')).toBeTruthy();
+  expect(screen.getByText('63.50 MiB / 92.00 MiB')).toBeTruthy();
+  expect(screen.getByText('901 records')).toBeTruthy();
+  expect(screen.getByText('126.00 MiB')).toBeTruthy();
+  expect(screen.getByText('582')).toBeTruthy();
+  expect(screen.getByText(/at 00:00 Beijing time/)).toBeTruthy();
+  expect(screen.getByText(/Last successful upload.*00:00:00/)).toBeTruthy();
+});
+
+test('empty package reports zero volume and no previous successful upload', async () => {
+  api.defaults.adapter = async (config) =>
+    reply(config, {
+      mode: 'automatic',
+      state: 'idle',
+      current_package: { bytes: 0, target_bytes: 92 * 1024 ** 2, records: 0 },
+      today: {
+        qualified: 0,
+        packages: 0,
+        records: 0,
+        bytes: 0,
+        last_sent_at: 0,
+      },
+    });
+  render(<SFTPDelivery active />);
+  expect(await screen.findByText('0 B / 92.00 MiB')).toBeTruthy();
+  expect(screen.getByText(/Last successful upload.*—/)).toBeTruthy();
+  expect(screen.queryByText('Collecting records')).toBeNull();
+});
+
 test('backfill keeps both dates; failed refresh preserves returned package and reject reason', async () => {
   let calls = 0;
   api.defaults.adapter = async (config) => {

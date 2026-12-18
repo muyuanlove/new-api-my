@@ -152,12 +152,16 @@ func ReserveSFTPBatch(ctx context.Context, b *ConversationSFTPBatch, archive *mo
 		if err := tx.Create(b).Error; err != nil {
 			return err
 		}
-		q := tx.Model(&ConversationSFTPItem{}).Where("scope = ? AND source_day = ? AND batch_id = 0 AND id IN ?", b.Scope, b.SourceDay, archive.IDs).Update("batch_id", b.ID)
-		if q.Error != nil {
-			return q.Error
-		}
-		if q.RowsAffected != int64(b.Records) {
-			return errors.New("SFTP batch already reserved")
+		// Bound SQL parameters, not package records. A conflict in any
+		// chunk must roll back both the receipt and every earlier chunk.
+		for ids := range slices.Chunk(archive.IDs, 900) {
+			q := tx.Model(&ConversationSFTPItem{}).Where("scope = ? AND source_day = ? AND batch_id = 0 AND id IN ?", b.Scope, b.SourceDay, ids).Update("batch_id", b.ID)
+			if q.Error != nil {
+				return q.Error
+			}
+			if q.RowsAffected != int64(len(ids)) {
+				return errors.New("SFTP batch already reserved")
+			}
 		}
 		return nil
 	})
@@ -315,6 +319,40 @@ func SFTPSentBatches(ctx context.Context, scope string) ([]ConversationSFTPBatch
 
 func ArchiveSFTPBatches(ctx context.Context, scope string, before int64) error {
 	return LOG_DB.WithContext(ctx).Model(&ConversationSFTPBatch{}).Where("scope = ? AND status = ? AND sent_at < ?", scope, SFTPSent, before).Update("status", SFTPArchived).Error
+}
+
+// Qualified counts unique eligible requests by data day. Uploads count
+// successful transfers by send time (including previous-day tail packages).
+type SFTPDaily struct {
+	Qualified  int64 `json:"qualified"`
+	Packages   int64 `json:"packages"`
+	Records    int64 `json:"records"`
+	Bytes      int64 `json:"bytes"`
+	LastSentAt int64 `json:"last_sent_at"`
+}
+
+func SFTPToday(ctx context.Context, scope string, now time.Time) (*SFTPDaily, error) {
+	y, m, d := now.In(monthdelivery.Beijing).Date()
+	start := time.Date(y, m, d, 0, 0, 0, 0, monthdelivery.Beijing)
+	day := start.Format(monthdelivery.DayLayout)
+	from, until := start.Unix(), start.AddDate(0, 0, 1).Unix()
+	db := LOG_DB.WithContext(ctx)
+	// Count pending rows via the queue index, not a scan of all retained
+	// request digests. A single statement sees both sides of a reservation.
+	// Corrected batches have already put their original IDs back in the queue.
+	pending := db.Model(&ConversationSFTPItem{}).Select("COUNT(*)").
+		Where("scope = ? AND batch_id = 0 AND source_day = ?", scope, day)
+	var result SFTPDaily
+	err := db.Model(&ConversationSFTPBatch{}).Where("scope = ?", scope).
+		Select(`(?) + COALESCE(SUM(CASE WHEN source_day = ? AND status <> ? THEN records ELSE 0 END), 0) AS qualified,
+			COUNT(CASE WHEN sent_at >= ? AND sent_at < ? THEN 1 END) AS packages,
+			COALESCE(SUM(CASE WHEN sent_at >= ? AND sent_at < ? THEN records ELSE 0 END), 0) AS records,
+			COALESCE(SUM(CASE WHEN sent_at >= ? AND sent_at < ? THEN size ELSE 0 END), 0) AS bytes,
+			COALESCE(MAX(sent_at), 0) AS last_sent_at`,
+			pending, day, SFTPCorrected, from, until,
+			from, until, from, until).
+		Scan(&result).Error
+	return &result, err
 }
 
 type SFTPOverview struct {

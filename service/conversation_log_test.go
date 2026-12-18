@@ -1317,6 +1317,8 @@ const testSFTPGPT = `{"model":"gpt-6-sol","store":false,"include":["reasoning.en
 const testSFTPOutput = `[{"type":"reasoning","encrypted_content":"opaque-fixture"},{"role":"assistant","content":[{"type":"output_text","text":"Added a boundary case."}]}]`
 
 func TestConversationSFTPIndependentDelivery(t *testing.T) {
+	var buffer monthdelivery.BatchBuffer
+	defer buffer.Reset()
 	setupConversationExportJobTestDB(t)
 	restoreConversationLogTestSettings(t)
 	prev := common.ConversationLogStoreConfigured
@@ -1364,7 +1366,7 @@ func TestConversationSFTPIndependentDelivery(t *testing.T) {
 	// the exact same archive without advancing the S3 state.
 	require.NoError(t, db.Where("id > ?", oldLog.Id).Delete(&model.ConversationLog{}).Error)
 	now := time.Now().Add(72 * time.Hour)
-	b, a, err := nextDelivery(t.Context(), *cfg, now)
+	b, a, err := nextDelivery(t.Context(), *cfg, now, &buffer)
 	require.NoError(t, err)
 	require.NotNil(t, a)
 	defer a.Remove()
@@ -1384,13 +1386,13 @@ func TestConversationSFTPIndependentDelivery(t *testing.T) {
 	assert.NotContains(t, string(r.Response), "data: ")
 	second := model.ConversationSFTPBatch{Scope: b.Scope, SourceDay: b.SourceDay, Directory: b.Directory}
 	require.Error(t, model.ReserveSFTPBatch(t.Context(), &second, a))
-	retry, copyArchive, err := nextDelivery(t.Context(), *cfg, now)
+	retry, copyArchive, err := nextDelivery(t.Context(), *cfg, now, &buffer)
 	require.NoError(t, err)
 	require.NotNil(t, copyArchive)
 	defer copyArchive.Remove()
 	assert.Equal(t, a.SHA256, copyArchive.SHA256)
 	assert.Equal(t, b.ID, retry.ID)
-	late, rebuilt, err := nextDelivery(t.Context(), *cfg, now.Add(24*time.Hour))
+	late, rebuilt, err := nextDelivery(t.Context(), *cfg, now.Add(24*time.Hour), &buffer)
 	require.NoError(t, err)
 	require.NotNil(t, rebuilt)
 	defer rebuilt.Remove()
@@ -1399,7 +1401,7 @@ func TestConversationSFTPIndependentDelivery(t *testing.T) {
 	b = late
 	require.NoError(t, model.SetSFTPState(t.Context(), *b, model.SFTPPublishing, 0))
 	require.Error(t, model.SetSFTPState(t.Context(), *b, model.SFTPPublishing, 0))
-	held, archive, err := nextDelivery(t.Context(), *cfg, now)
+	held, archive, err := nextDelivery(t.Context(), *cfg, now, &buffer)
 	require.NoError(t, err)
 	require.NotNil(t, held)
 	assert.Nil(t, archive)
@@ -1426,6 +1428,8 @@ func TestConversationSFTPIndependentDelivery(t *testing.T) {
 }
 
 func TestConversationSFTPAllModelsArchive(t *testing.T) {
+	var buffer monthdelivery.BatchBuffer
+	defer buffer.Reset()
 	setupConversationExportJobTestDB(t)
 	restoreConversationLogTestSettings(t)
 	prev := common.ConversationLogStoreConfigured
@@ -1463,9 +1467,24 @@ func TestConversationSFTPAllModelsArchive(t *testing.T) {
 		`{"model":"client-alias","messages":`+testSFTPClaude+`}`,
 		`{"id":"msg_01Custom","model":"provider-snapshot","role":"assistant","content":[{"type":"text","text":"Done."}],"stop_reason":"end_turn","usage":{"input_tokens":8,"output_tokens":5}}`, false)
 
-	b, a, err := nextDelivery(t.Context(), *cfg, time.Now())
+	// A partial batch remains durable and unreserved until Beijing midnight.
+	var item model.ConversationSFTPItem
+	require.NoError(t, model.LOG_DB.First(&item).Error)
+	day, err := time.ParseInLocation(monthdelivery.DayLayout, item.SourceDay, monthdelivery.Beijing)
+	require.NoError(t, err)
+	midnight := day.AddDate(0, 0, 1)
+	b, a, err := nextDelivery(t.Context(), *cfg, midnight.Add(-time.Second), &buffer)
+	require.NoError(t, err)
+	require.Nil(t, b)
+	require.Nil(t, a)
+	stats, err := GetConversationSFTPStatus(t.Context())
+	require.NoError(t, err)
+	assert.Empty(t, stats.Batches)
+	assert.EqualValues(t, len(want), stats.Pending)
+	b, a, err = nextDelivery(t.Context(), *cfg, midnight, &buffer)
 	require.NoError(t, err)
 	require.NotNil(t, a)
+	assert.Equal(t, item.SourceDay, b.Directory)
 	defer a.Remove()
 	require.Equal(t, len(want), b.Records)
 	gz, err := gzip.NewReader(a.File)
@@ -1579,6 +1598,8 @@ func TestConversationSFTPNativeIDs(t *testing.T) {
 }
 
 func TestConversationSFTPOperator(t *testing.T) {
+	var buffer monthdelivery.BatchBuffer
+	defer buffer.Reset()
 	setupConversationExportJobTestDB(t)
 	db := model.LOG_DB
 	require.NoError(t, db.AutoMigrate(&model.ConversationSFTPBatch{}, &model.ConversationSFTPItem{}, &model.ConversationSFTPReject{}))
@@ -1621,7 +1642,7 @@ func TestConversationSFTPOperator(t *testing.T) {
 	assert.EqualValues(t, 2, stats.Pending)
 	assert.Empty(t, stats.Batches)
 	now := time.Date(2026, 12, 18, 3, 0, 0, 0, time.UTC)
-	b, a, err := nextDelivery(t.Context(), cfg, now)
+	b, a, err := nextDelivery(t.Context(), cfg, now, &buffer)
 	require.NoError(t, err)
 	require.NotNil(t, a)
 	defer a.Remove()
@@ -1655,7 +1676,7 @@ func TestConversationSFTPOperator(t *testing.T) {
 	assert.Zero(t, stats.Returned)
 	require.Len(t, stats.Batches, 1)
 	assert.Equal(t, model.SFTPCorrected, stats.Batches[0].Status)
-	again, aa, err := nextDelivery(t.Context(), cfg, now)
+	again, aa, err := nextDelivery(t.Context(), cfg, now, &buffer)
 	require.NoError(t, err)
 	require.NotNil(t, aa)
 	defer aa.Remove()
@@ -1681,6 +1702,8 @@ func TestConversationSFTPOperator(t *testing.T) {
 }
 
 func TestConversationSFTPDeadlinePriority(t *testing.T) {
+	var buffer monthdelivery.BatchBuffer
+	defer buffer.Reset()
 	setupConversationExportJobTestDB(t)
 	db := model.LOG_DB
 	require.NoError(t, db.AutoMigrate(&model.ConversationSFTPBatch{}, &model.ConversationSFTPItem{}, &model.ConversationSFTPReject{}))
@@ -1700,7 +1723,7 @@ func TestConversationSFTPDeadlinePriority(t *testing.T) {
 		require.NoError(t, model.CreateConversationLog(&model.ConversationLog{CreatedAt: stamp.Unix(), Delivery: &c}))
 	}
 	next := func() *model.ConversationSFTPBatch {
-		b, a, err := nextDelivery(ctx, cfg, now)
+		b, a, err := nextDelivery(ctx, cfg, now, &buffer)
 		require.NoError(t, err)
 		require.NotNil(t, a)
 		a.Remove()
@@ -1717,7 +1740,7 @@ func TestConversationSFTPDeadlinePriority(t *testing.T) {
 	require.Error(t, model.SetSFTPState(ctx, *older, model.SFTPPublishing, 0))
 	require.NoError(t, model.SetSFTPState(ctx, *first, model.SFTPPublishing, 0))
 	queue(due, 4)
-	locked, archive, err := nextDelivery(ctx, cfg, now)
+	locked, archive, err := nextDelivery(ctx, cfg, now, &buffer)
 	require.NoError(t, err)
 	require.Nil(t, archive)
 	require.Equal(t, first.ID, locked.ID, "never preempt an uncertain publication")
@@ -1732,8 +1755,101 @@ func TestConversationSFTPDeadlinePriority(t *testing.T) {
 	require.Equal(t, current, resumed.Directory)
 }
 
+func TestConversationSFTPLargeDailyBatch(t *testing.T) {
+	setupConversationExportJobTestDB(t)
+	db, ctx := model.LOG_DB, t.Context()
+	require.NoError(t, db.AutoMigrate(&model.ConversationSFTPBatch{}, &model.ConversationSFTPItem{}, &model.ConversationSFTPReject{}))
+	cfg := monthdelivery.Config{Mode: "automatic", Scope: "daily"}
+	midnight := time.Date(2026, 12, 31, 16, 0, 0, 0, time.UTC)
+	before := midnight.Add(-time.Second)
+	var buffer monthdelivery.BatchBuffer
+	defer buffer.Reset()
+	// The last row crosses the old SQL parameter boundary. The first 900
+	// and the next arrival together still fit in one small daily package.
+	items := make([]model.ConversationSFTPItem, 902)
+	for i := range items {
+		stamp := before
+		if i == 901 {
+			stamp = midnight
+		}
+		c := monthdelivery.Candidate{Format: "openai_responses", Platform: "openai", Model: "gpt-6-sol",
+			Status: 200, CompletedAt: stamp.UnixMilli(), Request: []byte(testSFTPGPT),
+			Response: []byte(fmt.Sprintf(`{"id":"resp_%040x","output":%s,"usage":{"input_tokens":2,"output_tokens":4}}`, i+1, testSFTPOutput))}
+		rec, why := c.Convert()
+		require.Empty(t, why)
+		payload, err := rec.Encode()
+		require.NoError(t, err)
+		items[i] = model.ConversationSFTPItem{Scope: cfg.Scope, SourceDay: rec.Meta.RequestTime[:10], RequestDigest: rec.Meta.Key(), Payload: payload}
+	}
+	require.NoError(t, db.CreateInBatches(items[:900], 100).Error)
+	b, a, err := nextDelivery(ctx, cfg, before, &buffer)
+	require.NoError(t, err)
+	require.Nil(t, b)
+	require.Nil(t, a)
+	require.NoError(t, db.Create(&items[900]).Error)
+	b, a, err = nextDelivery(ctx, cfg, before, &buffer)
+	require.NoError(t, err)
+	require.Nil(t, b)
+	require.Nil(t, a)
+	n, size := buffer.Progress()
+	assert.Equal(t, 901, n)
+	assert.Positive(t, size)
+	buffer.Reset() // process restart: no dependency on the partial file
+	require.NoError(t, db.Create(&items[901]).Error)
+
+	// A wrong-day ID in the second SQL chunk must undo the first chunk.
+	var ids []int64
+	require.NoError(t, db.Model(&model.ConversationSFTPItem{}).Order("id").Pluck("id", &ids).Error)
+	bad := &model.ConversationSFTPBatch{Scope: cfg.Scope, SourceDay: "2026-12-31", Directory: "2026-12-31"}
+	require.Error(t, model.ReserveSFTPBatch(ctx, bad, &monthdelivery.Archive{IDs: ids}))
+	stats, err := model.SFTPStats(ctx, cfg.Scope, "2026-12-31")
+	require.NoError(t, err)
+	assert.Empty(t, stats.Batches)
+	assert.EqualValues(t, 902, stats.Pending)
+	today, err := model.SFTPToday(ctx, cfg.Scope, before)
+	require.NoError(t, err)
+	assert.EqualValues(t, 901, today.Qualified)
+	assert.Zero(t, today.Packages)
+
+	b, a, err = nextDelivery(ctx, cfg, midnight, &buffer)
+	require.NoError(t, err)
+	require.NotNil(t, a)
+	defer a.Remove()
+	assert.Equal(t, "2026-12-31", b.Directory)
+	assert.Equal(t, 901, b.Records)
+	retry, replay, err := nextDelivery(ctx, cfg, midnight.Add(time.Minute), &buffer)
+	require.NoError(t, err)
+	require.NotNil(t, replay)
+	defer replay.Remove()
+	assert.Equal(t, b.ID, retry.ID)
+	assert.Equal(t, a.SHA256, replay.SHA256)
+	require.NoError(t, model.SetSFTPState(ctx, *b, model.SFTPPublishing, 0))
+	b.Status = model.SFTPPublishing
+	require.NoError(t, model.SetSFTPState(ctx, *b, model.SFTPSent, midnight.Unix()))
+	yesterday, err := model.SFTPToday(ctx, cfg.Scope, before)
+	require.NoError(t, err)
+	assert.EqualValues(t, 901, yesterday.Qualified)
+	assert.Zero(t, yesterday.Packages)
+	today, err = model.SFTPToday(ctx, cfg.Scope, midnight)
+	require.NoError(t, err)
+	assert.Equal(t, model.SFTPDaily{Qualified: 1, Packages: 1, Records: 901, Bytes: a.Size, LastSentAt: midnight.Unix()}, *today)
+	other, err := model.SFTPToday(ctx, "other", midnight)
+	require.NoError(t, err)
+	assert.Zero(t, *other)
+	b, a, err = nextDelivery(ctx, cfg, midnight, &buffer)
+	require.NoError(t, err)
+	assert.Nil(t, b)
+	assert.Nil(t, a)
+	n, _ = buffer.Progress()
+	assert.Equal(t, 1, n)
+}
+
 func TestConversationSFTPDeadline(t *testing.T) {
 	midnight := time.Date(2026, 12, 17, 16, 0, 0, 0, time.UTC)
+	before := midnight.Add(-time.Second)
+	assert.Equal(t, time.Second, sftpIdleDelay(before, before))
+	assert.Zero(t, sftpIdleDelay(before, midnight.Add(time.Second)))
+	assert.Equal(t, time.Minute, sftpIdleDelay(midnight, midnight))
 	assert.Equal(t, "2026-12-17", sftpDirectory("2026-12-17", midnight.Add(44*time.Minute+59*time.Second)))
 	assert.Equal(t, "2026-12-18", sftpDirectory("2026-12-17", midnight.Add(45*time.Minute)))
 	assert.Equal(t, "2026-12-18", sftpDirectory("2026-12-10", midnight))

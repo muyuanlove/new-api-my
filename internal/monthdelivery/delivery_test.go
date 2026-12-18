@@ -119,6 +119,83 @@ func TestDeliveryFinalSizeAndStructure(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestDeliveryIncrementalPackage(t *testing.T) {
+	const day = "2026-12-17"
+	var p BatchBuffer
+	defer p.Reset()
+	one := records(t, sample(1))
+	two := records(t, sample(1), sample(2))
+	a, err := p.Collect(day, day, false, one)
+	require.NoError(t, err)
+	require.Nil(t, a)
+	// A second wake (and a poll with no new arrivals) must not read the
+	// already compressed prefix, start another member or change the digest.
+	appendOnly := func(after int64) (int64, string, []byte, error) {
+		require.GreaterOrEqual(t, after, int64(1))
+		return two(after)
+	}
+	for range 2 {
+		a, err = p.Collect(day, day, false, appendOnly)
+		require.NoError(t, err)
+		require.Nil(t, a)
+	}
+	a, err = p.Collect(day, day, true, appendOnly)
+	require.NoError(t, err)
+	require.NotNil(t, a)
+	defer a.Remove()
+	assert.Equal(t, []int64{1, 2}, a.IDs)
+	retry, err := Build("", day, 2, two)
+	require.NoError(t, err)
+	defer retry.Remove()
+	assert.Equal(t, a.SHA256, retry.SHA256)
+	legacy := BatchBuffer{legacyGzip: true}
+	old, err := legacy.collect("", day, day, 2, MaxBytes, true, two)
+	require.NoError(t, err)
+	defer old.Remove()
+	assert.NotEqual(t, old.SHA256, a.SHA256)
+	replayed, err := Replay(day, 2, old.SHA256, two)
+	require.NoError(t, err)
+	defer replayed.Remove()
+	assert.Equal(t, old.SHA256, replayed.SHA256)
+	_, err = Replay(day, 2, strings.Repeat("0", 64), two)
+	require.Error(t, err)
+
+	// A late previous-day row preempts the open day without mixing dates.
+	a, err = p.Collect(day, day, false, two)
+	require.NoError(t, err)
+	require.Nil(t, a)
+	older, err := p.Collect("2026-12-16", day, true, one)
+	require.NoError(t, err)
+	defer older.Remove()
+	assert.Equal(t, []int64{1}, older.IDs)
+	rebuilt, err := p.Collect(day, day, true, two)
+	require.NoError(t, err)
+	defer rebuilt.Remove()
+	assert.Equal(t, retry.SHA256, rebuilt.SHA256)
+}
+
+func TestDeliveryAutomaticOversizeKeepsWholeRequests(t *testing.T) {
+	const day = "2026-12-17"
+	first, err := Build("", day, 1, records(t, sample(1)))
+	require.NoError(t, err)
+	defer first.Remove()
+	var p BatchBuffer
+	defer p.Reset()
+	// Use a measured package size as a small hard limit. A new complete
+	// request pushes the file over it; the prefix must be sent, not stalled.
+	large := sample(2)
+	large.Request = []byte(`{"model":"example","input":"` + strings.Repeat("a", 1<<20) + `"}`)
+	a, err := p.collect("", day, day, 0, first.Size+128, false, records(t, sample(1), large))
+	require.NoError(t, err)
+	require.NotNil(t, a)
+	defer a.Remove()
+	assert.Equal(t, first.SHA256, a.SHA256)
+	assert.Equal(t, []int64{1}, a.IDs)
+	over, err := p.collect("", day, day, 0, first.Size+128, false, records(t, large))
+	require.ErrorIs(t, err, ErrOversize)
+	assert.Equal(t, []int64{1}, over.IDs)
+}
+
 func TestDeliveryStreamAndSession(t *testing.T) {
 	c := sample(5)
 	c.Stream = true

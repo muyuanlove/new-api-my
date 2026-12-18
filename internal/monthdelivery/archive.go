@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"os"
 	"strings"
@@ -42,20 +43,112 @@ func Build(dir, date string, maxRecords int, fetch Fetch) (*Archive, error) {
 	return build(dir, date, maxRecords, MaxBytes, fetch)
 }
 
+// Replay must also recognize reservations created before record-boundary
+// gzip flushes. Never publish a different digest under a reserved batch ID.
+func Replay(date string, records int, digest string, fetch Fetch) (*Archive, error) {
+	a, err := Build("", date, records, fetch)
+	if err != nil && !errors.Is(err, ErrOversize) {
+		return nil, err
+	}
+	if err == nil {
+		if a.SHA256 == digest {
+			return a, nil
+		}
+		a.Remove()
+	}
+	p := BatchBuffer{legacyGzip: true}
+	a, err = p.collect("", date, date, records, MaxBytes, true, fetch)
+	if err != nil {
+		return nil, err
+	}
+	if a.SHA256 != digest {
+		a.Remove()
+		return nil, errors.New("reserved SFTP batch changed")
+	}
+	return a, nil
+}
+
+const TargetBytes = 92 * 1024 * 1024
+
+// BatchBuffer belongs to one sender and one recipient. The file is a disposable
+// cache: until reservation, every item stays pending in the durable outbox.
+// Never flush gzip on a wake-up: retry bytes must not depend on arrival timing.
+type BatchBuffer struct {
+	source, date string
+	legacyGzip   bool
+	archive      *Archive
+	digest       hash.Hash
+	size         counter
+	gz           *gzip.Writer
+	tw           *tar.Writer
+	seen         map[string]bool
+}
+
+type counter int64
+
+func (n *counter) Write(b []byte) (int, error) { *n += counter(len(b)); return len(b), nil }
+
+func (p *BatchBuffer) Reset() {
+	if p.archive != nil {
+		p.archive.Remove()
+	}
+	*p = BatchBuffer{}
+}
+
+func (p *BatchBuffer) Progress() (records int, compressed int64) {
+	if p.archive == nil {
+		return 0, 0
+	}
+	return len(p.archive.IDs), int64(p.size)
+}
+
+// Collect appends newly committed records. A nil archive without an error means
+// the day's batch is still open. Only closed data days flush below the target.
+func (p *BatchBuffer) Collect(source, date string, flush bool, fetch Fetch) (*Archive, error) {
+	return p.collect("", source, date, 0, MaxBytes, flush, fetch)
+}
+
+// One-shot builds are for previews, pilots and replay of an exact reservation.
 func build(dir, date string, maxRecords int, limit int64, fetch Fetch) (*Archive, error) {
-	if _, err := time.Parse(DayLayout, date); err != nil || maxRecords < 1 || limit < 1 || limit > MaxBytes {
+	if maxRecords < 1 {
 		return nil, errors.New("invalid package bounds")
 	}
+	var p BatchBuffer
+	return p.collect(dir, date, date, maxRecords, limit, true, fetch)
+}
+
+func (p *BatchBuffer) collect(dir, source, date string, maxRecords int, limit int64, flush bool, fetch Fetch) (*Archive, error) {
+	if p.archive != nil && (p.source != source || p.date != date) {
+		p.Reset()
+	}
+	if _, err := time.Parse(DayLayout, date); err != nil || limit < 1 || limit > MaxBytes {
+		return nil, errors.New("invalid package bounds")
+	}
+	target := limit * TargetBytes / MaxBytes
 	for {
-		f, err := os.CreateTemp(dir, ".month-*.partial")
-		if err != nil {
+		if p.archive == nil {
+			f, err := os.CreateTemp(dir, ".month-*.partial")
+			if err != nil {
+				return nil, err
+			}
+			// Previews need a real path; sender files are unlinked before writing.
+			p.source, p.date = source, date
+			p.archive = &Archive{File: f, unlinked: dir == "" && os.Remove(f.Name()) == nil}
+			p.digest = sha256.New()
+			p.gz = gzip.NewWriter(io.MultiWriter(f, p.digest, &p.size))
+			p.tw = tar.NewWriter(p.gz)
+			p.seen = make(map[string]bool)
+		}
+		if err := p.appendRecords(fetch, maxRecords, target); err != nil {
+			p.Reset()
 			return nil, err
 		}
-		// Network staging needs only a file descriptor. Unlink it before any
-		// private bytes are written where supported, so even SIGKILL cannot
-		// leave a readable package behind. Operator previews need a real path.
-		a := &Archive{File: f, unlinked: dir == "" && os.Remove(f.Name()) == nil}
-		err = a.write(date, maxRecords, limit, fetch)
+		if !flush && int64(p.size) < target {
+			return nil, nil
+		}
+		a := p.archive
+		err := p.finish(limit)
+		*p = BatchBuffer{legacyGzip: p.legacyGzip} // hand the completed archive to the caller
 		if err == nil {
 			return a, nil
 		}
@@ -63,23 +156,19 @@ func build(dir, date string, maxRecords int, limit int64, fetch Fetch) (*Archive
 		if !errors.Is(err, ErrOversize) || len(a.IDs) <= 1 {
 			return a, err
 		}
-		// A record cannot be split. Retry the prefix without the last item.
-		maxRecords = len(a.IDs) - 1
+		// The last request did not fit. Publish the prefix even below target;
+		// the remaining request is still in the queue, never split or skipped.
+		maxRecords, flush = len(a.IDs)-1, true
 	}
 }
 
-type counter int64
-
-func (n *counter) Write(b []byte) (int, error) { *n += counter(len(b)); return len(b), nil }
-
-func (a *Archive) write(date string, maxRecords int, limit int64, fetch Fetch) error {
-	var size counter
-	digest := sha256.New()
-	gz := gzip.NewWriter(io.MultiWriter(a.File, digest, &size))
-	tw := tar.NewWriter(gz)
-	seen := map[string]bool{}
+func (p *BatchBuffer) appendRecords(fetch Fetch, maxRecords int, target int64) error {
+	a := p.archive
 	var after int64
-	for len(a.IDs) < maxRecords {
+	if n := len(a.IDs); n > 0 {
+		after = a.IDs[n-1]
+	}
+	for maxRecords == 0 || len(a.IDs) < maxRecords {
 		id, key, data, err := fetch(after)
 		if err != nil {
 			return err
@@ -87,41 +176,51 @@ func (a *Archive) write(date string, maxRecords int, limit int64, fetch Fetch) e
 		if id == 0 {
 			break
 		}
-		if id <= after || seen[key] {
+		if id <= after || p.seen[key] {
 			return errors.New("duplicate or unordered delivery item")
 		}
 		r, err := Decode(data)
 		if err != nil || r.Meta.Key() != key {
 			return errors.New("delivery item failed integrity check")
 		}
-		if err = r.add(tw, date); err != nil {
+		if err = r.add(p.tw, p.date); err != nil {
 			return err
 		}
-		seen[key] = true
+		// Measure the actual compressed stream, including short, highly
+		// compressible records that would otherwise stay buffered until EOF.
+		if !p.legacyGzip {
+			if err := p.gz.Flush(); err != nil {
+				return err
+			}
+		}
+		p.seen[key] = true
 		a.IDs = append(a.IDs, id)
 		after = id
-		if int64(size) >= limit*92/100 {
+		if int64(p.size) >= target {
 			break
 		}
-	}
-	if err := tw.Close(); err != nil {
-		return err
-	}
-	if err := gz.Close(); err != nil {
-		return err
-	}
-	a.Size = int64(size)
-	if a.Size > limit {
-		return ErrOversize
 	}
 	if len(a.IDs) == 0 {
 		return io.EOF
 	}
-	a.SHA256 = hex.EncodeToString(digest.Sum(nil))
-	if _, err := a.File.Seek(0, io.SeekStart); err != nil {
+	return nil
+}
+
+func (p *BatchBuffer) finish(limit int64) error {
+	if err := p.tw.Close(); err != nil {
 		return err
 	}
-	return nil
+	if err := p.gz.Close(); err != nil {
+		return err
+	}
+	a := p.archive
+	a.Size = int64(p.size)
+	if a.Size > limit {
+		return ErrOversize
+	}
+	a.SHA256 = hex.EncodeToString(p.digest.Sum(nil))
+	_, err := a.File.Seek(0, io.SeekStart)
+	return err
 }
 
 func (r Record) add(tw *tar.Writer, date string) error {

@@ -21,6 +21,9 @@ import (
 	"github.com/QuantumNous/new-api/setting/conversation_log_setting"
 
 	"github.com/glebarez/sqlite"
+	sqlmysql "github.com/go-sql-driver/mysql"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/stretchr/testify/require"
 	"gorm.io/driver/mysql"
 	"gorm.io/driver/postgres"
@@ -1120,21 +1123,37 @@ func setupConversationExportJobTestDB(t *testing.T) {
 	require.NoError(t, err)
 	sqlDB, err := db.DB()
 	require.NoError(t, err)
-	// Each test owns a private database/schema and one connection. Never touch
-	// existing tables in the explicitly configured integration-test server.
+	// Cancelling a sender during a query can discard the physical connection.
+	// Bind the private database/schema on EVERY connection, not with a one-off
+	// USE/SET that would let a reconnect fall back to the supplied database.
 	sqlDB.SetMaxOpenConns(1)
 	t.Cleanup(func() { _ = sqlDB.Close() })
 	schema := fmt.Sprintf("conversation_export_%d", time.Now().UnixNano())
+	admin := db
+	var isolated gorm.Dialector
 	switch dialect {
 	case common.DatabaseTypeMySQL:
-		require.NoError(t, db.Exec("CREATE DATABASE "+schema+" CHARACTER SET utf8mb4").Error)
-		t.Cleanup(func() { require.NoError(t, db.Exec("DROP DATABASE "+schema).Error) })
-		_, err = sqlDB.Exec("USE " + schema)
+		config, err := sqlmysql.ParseDSN(os.Getenv("TEST_MYSQL_DSN"))
 		require.NoError(t, err)
+		require.NoError(t, admin.Exec("CREATE DATABASE "+schema+" CHARACTER SET utf8mb4").Error)
+		t.Cleanup(func() { require.NoError(t, admin.Exec("DROP DATABASE "+schema).Error) })
+		config.DBName = schema
+		isolated = mysql.Open(config.FormatDSN())
 	case common.DatabaseTypePostgreSQL:
-		require.NoError(t, db.Exec("CREATE SCHEMA "+schema).Error)
-		t.Cleanup(func() { require.NoError(t, db.Exec("DROP SCHEMA "+schema+" CASCADE").Error) })
-		require.NoError(t, db.Exec("SET search_path TO "+schema).Error)
+		config, err := pgx.ParseConfig(os.Getenv("TEST_POSTGRES_DSN"))
+		require.NoError(t, err)
+		require.NoError(t, admin.Exec("CREATE SCHEMA "+schema).Error)
+		t.Cleanup(func() { require.NoError(t, admin.Exec("DROP SCHEMA "+schema+" CASCADE").Error) })
+		config.RuntimeParams["search_path"] = schema
+		isolated = postgres.New(postgres.Config{Conn: stdlib.OpenDB(*config)})
+	}
+	if isolated != nil {
+		db, err = gorm.Open(isolated, &gorm.Config{})
+		require.NoError(t, err)
+		pool, err := db.DB()
+		require.NoError(t, err)
+		pool.SetMaxOpenConns(1)
+		t.Cleanup(func() { _ = pool.Close() })
 	}
 	require.NoError(t, db.AutoMigrate(&model.ConversationLog{}, &model.ConversationExportJob{}, &model.ConversationS3UploadLog{}, &model.ConversationDailyVolume{}))
 	model.LOG_DB = db

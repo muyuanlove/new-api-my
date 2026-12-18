@@ -18,6 +18,7 @@ import (
 
 var deliveryConfig atomic.Pointer[monthdelivery.Config]
 var deliveryState atomic.Value
+var deliveryProgress atomic.Pointer[SFTPPackProgress]
 var deliveryMu sync.Mutex
 var deliveryRuntime *sftpRuntime
 
@@ -77,7 +78,15 @@ func attachConversationSFTP(log *model.ConversationLog, s relaycommon.Conversati
 	}
 }
 
+type SFTPPackProgress struct {
+	Records     int   `json:"records"`
+	Bytes       int64 `json:"bytes"`
+	TargetBytes int64 `json:"target_bytes"`
+}
+
 type ConversationSFTPStatus struct {
+	Today          *model.SFTPDaily  `json:"today,omitempty"`
+	CurrentPackage *SFTPPackProgress `json:"current_package,omitempty"`
 	model.SFTPOverview
 	Connection *monthdelivery.ConnectionView `json:"connection,omitempty"`
 	CanSwitch  bool                          `json:"can_switch"`
@@ -92,6 +101,7 @@ func GetConversationSFTPStatus(ctx context.Context) (ConversationSFTPStatus, err
 	deliveryMu.Lock()
 	data.CanSwitch = common.IsMasterNode && deliveryRuntime != nil && os.Getenv("CONVERSATION_SFTP_CONFIG") == ""
 	data.State, _ = deliveryState.Load().(string)
+	data.CurrentPackage = deliveryProgress.Load()
 	if view, err := monthdelivery.ConnectionStatus(); err == nil {
 		if !view.Saved {
 			if recipient, e := monthdelivery.OperatorRecipient(os.Getenv("CONVERSATION_SFTP_CONFIG")); e == nil {
@@ -108,9 +118,13 @@ func GetConversationSFTPStatus(ctx context.Context) (ConversationSFTPStatus, err
 		scope = cfg.Scope
 	}
 	deliveryMu.Unlock()
-	since := time.Now().In(monthdelivery.Beijing).AddDate(0, 0, -6).Format(monthdelivery.DayLayout)
+	now := time.Now().In(monthdelivery.Beijing)
+	since := now.AddDate(0, 0, -6).Format(monthdelivery.DayLayout)
 	var err error
 	data.SFTPOverview, err = model.SFTPStats(ctx, scope, since)
+	if err == nil && scope != "" {
+		data.Today, err = model.SFTPToday(ctx, scope, now)
+	}
 	return data, err
 }
 
@@ -265,40 +279,57 @@ func nextSFTPSource(ctx context.Context, scope string, now time.Time, ready *mod
 	return model.NextSFTPDay(ctx, scope, "")
 }
 
-func nextDelivery(ctx context.Context, cfg monthdelivery.Config, now time.Time) (*model.ConversationSFTPBatch, *monthdelivery.Archive, error) {
+var errSFTPSkippedOversize = errors.New("oversize SFTP record rejected")
+
+func nextDelivery(ctx context.Context, cfg monthdelivery.Config, now time.Time, pending *monthdelivery.BatchBuffer) (*model.ConversationSFTPBatch, *monthdelivery.Archive, error) {
 	batch, err := model.NextSFTPBatch(ctx, cfg.Scope)
 	if err != nil {
 		return nil, nil, err
 	}
-	if batch != nil && batch.Status == model.SFTPPublishing {
-		return batch, nil, nil
-	}
-	day, err := nextSFTPSource(ctx, cfg.Scope, now, batch)
-	if err != nil || day == "" {
-		return nil, nil, err
-	}
-	limit := 900 // also below the legacy SQLite host-parameter limit
-	if cfg.Mode == "pilot" {
-		limit = 300
-	}
 	if batch != nil {
-		if batch.SourceDay != day || batch.Directory != sftpDirectory(day, now) || batch.Records > limit {
-			if err := model.ReleaseSFTPReservation(ctx, *batch); err != nil {
-				return nil, nil, err
-			}
-			batch = nil
-		} else {
-			limit = batch.Records
+		pending.Reset()
+		if batch.Status == model.SFTPPublishing {
+			return batch, nil, nil
 		}
 	}
-	if batch == nil {
-		batch = &model.ConversationSFTPBatch{Scope: cfg.Scope, SourceDay: day, Directory: sftpDirectory(day, now)}
-	}
-	a, err := monthdelivery.Build("", batch.Directory, limit, model.SFTPItems(ctx, *batch))
-	if errors.Is(err, monthdelivery.ErrOversize) && batch.ID == 0 && a != nil && len(a.IDs) == 1 {
-		return nil, nil, model.RejectOversizeSFTP(ctx, cfg.Scope, batch.SourceDay, a.IDs[0])
-	}
+	day, err := nextSFTPSource(ctx, cfg.Scope, now, batch)
 	if err != nil {
+		return nil, nil, err
+	}
+	if day == "" {
+		pending.Reset()
+		return nil, nil, nil
+	}
+	directory := sftpDirectory(day, now)
+	if batch != nil && (batch.SourceDay != day || batch.Directory != directory || cfg.Mode == "pilot" && batch.Records > 300) {
+		if err := model.ReleaseSFTPReservation(ctx, *batch); err != nil {
+			return nil, nil, err
+		}
+		batch = nil
+	}
+	if batch == nil {
+		batch = &model.ConversationSFTPBatch{Scope: cfg.Scope, SourceDay: day, Directory: directory}
+	}
+	fetch := model.SFTPItems(ctx, *batch)
+	var a *monthdelivery.Archive
+	switch {
+	case batch.ID != 0:
+		// Retries always replay their exact reservation, including old small batches.
+		a, err = monthdelivery.Replay(directory, batch.Records, batch.Digest, fetch)
+	case cfg.Mode == "automatic":
+		closedDay := day < now.In(monthdelivery.Beijing).Format(monthdelivery.DayLayout)
+		a, err = pending.Collect(day, directory, closedDay, fetch)
+	default:
+		// Manual pilot and offline operator operations retain immediate packaging.
+		a, err = monthdelivery.Build("", directory, 300, fetch)
+	}
+	if errors.Is(err, monthdelivery.ErrOversize) && batch.ID == 0 && a != nil && len(a.IDs) == 1 {
+		if rejectErr := model.RejectOversizeSFTP(ctx, cfg.Scope, day, a.IDs[0]); rejectErr != nil {
+			return nil, nil, rejectErr
+		}
+		return nil, nil, errSFTPSkippedOversize
+	}
+	if err != nil || a == nil {
 		return nil, nil, err
 	}
 	if batch.ID == 0 {
@@ -355,7 +386,18 @@ func reviewDeliveryReturns(ctx context.Context, remote *monthdelivery.Remote, ba
 	return model.ArchiveSFTPBatches(ctx, batches[0].Scope, now.Unix()-7*86400)
 }
 
+// A minute poll covers other writers. Always wake at the Beijing date boundary,
+// even if the last poll started just before midnight and no more records arrive.
+func sftpIdleDelay(started, now time.Time) time.Duration {
+	y, m, d := started.In(monthdelivery.Beijing).Date()
+	midnight := time.Date(y, m, d+1, 0, 0, 0, 0, monthdelivery.Beijing)
+	return max(0, min(time.Minute, midnight.Sub(now)))
+}
+
 func runSFTPDelivery(ctx context.Context, cfg monthdelivery.Config, drain <-chan struct{}) {
+	var pending monthdelivery.BatchBuffer
+	defer pending.Reset()
+	defer deliveryProgress.Store(nil)
 	var review time.Time
 	var remote *monthdelivery.Remote
 	closeRemote := func() {
@@ -403,8 +445,17 @@ func runSFTPDelivery(ctx context.Context, cfg monthdelivery.Config, drain <-chan
 			deliveryState.Store("packing")
 			var b *model.ConversationSFTPBatch
 			var a *monthdelivery.Archive
-			b, a, err = nextDelivery(ctx, cfg, now)
+			b, a, err = nextDelivery(ctx, cfg, now, &pending)
+			records, size := pending.Progress()
+			if cfg.Mode == "automatic" {
+				deliveryProgress.Store(&SFTPPackProgress{Records: records, Bytes: size, TargetBytes: monthdelivery.TargetBytes})
+			}
 			switch {
+			case errors.Is(err, errSFTPSkippedOversize):
+				// Already rejected in the outbox. Continue immediately with its successor.
+				continue
+			case err == nil && b == nil && records > 0:
+				state = "collecting"
 			case err != nil:
 				state = "packing_failed"
 			case b == nil:
@@ -449,7 +500,8 @@ func runSFTPDelivery(ctx context.Context, cfg monthdelivery.Config, drain <-chan
 			delay = 2 * time.Minute
 		}
 		var wake <-chan struct{}
-		if state == "idle" {
+		if state == "idle" || state == "collecting" {
+			delay = sftpIdleDelay(now, time.Now())
 			wake = model.SFTPQueueChanges()
 		}
 		deliveryState.Store(state)
