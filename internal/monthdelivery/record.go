@@ -351,28 +351,25 @@ func parseResponse(raw []byte, stream bool, proto string) ([]byte, observed, str
 	return result.Bytes(), o, ""
 }
 
-// Gemini generateContent names the model in the URL. The live capture
-// supplies the actual upstream model; import may take it from the route.
-// Both paths check the channel allowlist. Keep biz_request.json unchanged.
-func checkRequest(raw []byte, proto, model string) (common.RawMessage, string) {
+// The gateway or the native URL supplies the upstream model. Use the
+// request as a fallback, not an allowlist or an equality check: aliases,
+// provider snapshots and deployment IDs may legitimately differ.
+func checkRequest(raw []byte, model string) (common.RawMessage, string, string) {
 	var req struct {
-		Model          common.RawMessage `json:"model"`
+		Model          string            `json:"model"`
 		ClientMetadata common.RawMessage `json:"client_metadata"`
 	}
 	body := bytes.TrimSpace(raw)
 	if len(body) == 0 || body[0] != '{' || !utf8.Valid(body) || common.Unmarshal(body, &req) != nil {
-		return nil, "request"
+		return nil, "", "request"
 	}
 	if strings.TrimSpace(model) == "" {
-		return nil, "model"
+		model = req.Model
 	}
-	if proto != "VERTEX" || len(req.Model) != 0 {
-		var supplied string
-		if common.Unmarshal(req.Model, &supplied) != nil || supplied != model {
-			return nil, "model"
-		}
+	if strings.TrimSpace(model) == "" {
+		return nil, "", "model"
 	}
-	return req.ClientMetadata, ""
+	return req.ClientMetadata, model, ""
 }
 
 func (c Candidate) Convert() (Record, string) {
@@ -386,7 +383,7 @@ func (c Candidate) Convert() (Record, string) {
 	if proto == "" || !ValidPlatform(c.Platform) {
 		return Record{}, "protocol"
 	}
-	clientMetadata, reason := checkRequest(c.Request, proto, c.Model)
+	clientMetadata, model, reason := checkRequest(c.Request, c.Model)
 	if reason != "" {
 		return Record{}, reason
 	}
@@ -418,7 +415,7 @@ func (c Candidate) Convert() (Record, string) {
 	}
 	return Record{Meta: Metadata{RequestID: o.id, SessionID: c.SessionID,
 		RequestTime: time.UnixMilli(c.CompletedAt).In(Beijing).Format(TimeLayout),
-		HTTPStatus:  c.Status, Protocol: proto, RequestMode: mode, ModelName: c.Model,
+		HTTPStatus:  c.Status, Protocol: proto, RequestMode: mode, ModelName: model,
 		Platform: c.Platform, InputTokens: o.in, OutputTokens: o.out, ProviderCode: ProviderCode},
 		Request: request, Response: response}, ""
 }

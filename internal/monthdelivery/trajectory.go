@@ -2,54 +2,43 @@ package monthdelivery
 
 import (
 	"bytes"
-	"regexp"
 	"slices"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 )
 
-// The transport can parse more protocols than this particular contract buys.
-// A new contract must not silently release a queue created under an older one.
+// All previously accepted records remain eligible. Keep the queue scope.
 const trajectoryVersion = "month-trajectory-v1"
 
-type family string
-
-const (
-	ty1    family = "TY1"
-	ty2    family = "TY2"
-	gemini family = "Gemini"
-)
-
-// The contract lists exact GPT and Claude variants. Gemini is an owner-
-// authorized addition, still restricted to the configured actual model IDs.
-var geminiModel = regexp.MustCompile(`^gemini-[a-z0-9][a-z0-9._-]*$`)
-
-func currentFamily(model string) family {
-	switch model {
-	case "gpt-6-astra", "gpt-6-sol", "gpt-5.6-sol":
-		return ty1
-	case "claude-fable-5-1", "claude-fable-5", "claude-opus-5-5", "claude-opus-5":
-		return ty2
-	}
-	if geminiModel.MatchString(model) {
-		return gemini
-	}
-	return ""
+// Only use provider hints to select metadata and applicable proof checks.
+// Do not alter the actual model name in the request, reply or metadata.
+func modelLeaf(model string) string {
+	name := strings.ToLower(strings.TrimSpace(model))
+	return name[strings.LastIndexByte(name, '/')+1:]
 }
 
-// PlatformForModel runs on the resolved upstream model, never a client alias.
-// A mixed channel can deliver several model families.
-func PlatformForModel(model string) string {
-	switch currentFamily(model) {
-	case ty1:
-		return "openai"
-	case ty2:
-		return "anthropic"
-	case gemini:
+// PlatformForRequest describes the wire format, not a model allowlist.
+// For compatible chat endpoints, retain known provider hints. An unfamiliar
+// model on an OpenAI-compatible endpoint is still a valid chat trajectory.
+func PlatformForRequest(format, model string) string {
+	switch format {
+	case "gemini":
 		return "ai_studio"
+	case "claude":
+		return "anthropic"
+	case "openai_responses":
+		return "openai"
 	}
-	return ""
+	name := modelLeaf(model)
+	switch {
+	case strings.HasPrefix(name, "claude-"):
+		return "anthropic"
+	case strings.HasPrefix(name, "gemini-"):
+		return "ai_studio"
+	default:
+		return "openai"
+	}
 }
 
 type object = map[string]any
@@ -352,7 +341,7 @@ func gptSettings(req object) bool {
 }
 
 type trajectoryCheck struct {
-	family                             family
+	gptProof, claudeProof              bool
 	meta                               Metadata
 	stream                             bool
 	replied, finished, signed, started bool
@@ -383,13 +372,10 @@ func (c *trajectoryCheck) request(req object) string {
 	if c.meta.HTTPStatus < 200 || c.meta.HTTPStatus >= 300 {
 		return "status_time"
 	}
-	if (c.meta.Protocol != "VERTEX" || req["model"] != nil) && req["model"] != c.meta.ModelName {
-		return "model"
-	}
 	if stream, ok := req["stream"]; ok && stream != c.stream {
 		return "stream"
 	}
-	if c.family == ty1 && hasMedia(req) {
+	if c.gptProof && hasMedia(req) {
 		return "media"
 	}
 	if n, provided := req["n"]; provided && numberKey(n) != "1" {
@@ -401,29 +387,23 @@ func (c *trajectoryCheck) request(req object) string {
 		}
 	}
 	history := req["messages"]
-	switch c.family {
-	case ty1:
-		if c.meta.Protocol != "OPENAI_RESPONSES" || !gptSettings(req) { // never alter live requests
+	switch c.meta.Protocol {
+	case "OPENAI_RESPONSES":
+		if c.gptProof && !gptSettings(req) {
 			return "gpt_history"
 		}
 		history = req["input"]
-	case ty2:
-		if c.meta.Protocol != "ANTHROPIC" && c.meta.Protocol != "OPENAI" {
-			return "protocol"
-		}
-	case gemini:
-		if c.meta.Protocol == "VERTEX" {
-			history = req["contents"]
-		} else if c.meta.Protocol != "OPENAI" {
-			return "protocol"
-		}
+	case "VERTEX":
+		history = req["contents"]
+	case "OPENAI", "ANTHROPIC":
+		// Chat Completions and Messages both carry messages.
 	default:
-		return "inactive_model"
+		return "protocol"
 	}
 	return historyCheck(list(history), c.meta.Protocol)
 }
 
-func (c *trajectoryCheck) gpt(e object) string {
+func (c *trajectoryCheck) responses(e object) string {
 	out := e
 	if c.stream {
 		if c.finished {
@@ -432,7 +412,7 @@ func (c *trajectoryCheck) gpt(e object) string {
 		switch e["type"] {
 		case "response.output_item.added", "response.output_item.done":
 			item := asObject(e["item"])
-			if item["type"] != "reasoning" {
+			if !c.gptProof || item["type"] != "reasoning" {
 				return ""
 			}
 			// A provisional item can have no ciphertext. Check its completed
@@ -468,7 +448,7 @@ func (c *trajectoryCheck) gpt(e object) string {
 	confirmed := 0
 	for _, x := range list(out["output"]) {
 		item := asObject(x)
-		if item["type"] == "reasoning" {
+		if c.gptProof && item["type"] == "reasoning" {
 			if !nonblank(item["encrypted_content"]) {
 				return "encrypted"
 			}
@@ -514,7 +494,7 @@ func refused(m object) bool {
 	return false
 }
 
-func (c *trajectoryCheck) claude(e object) string {
+func (c *trajectoryCheck) messages(e object) string {
 	// Explicit refusal/truncation overrides an otherwise signed 2xx reply.
 	for _, part := range []object{e, asObject(e["delta"]), asObject(e["message"])} {
 		switch part["stop_reason"] {
@@ -527,7 +507,10 @@ func (c *trajectoryCheck) claude(e object) string {
 	if !c.stream {
 		c.finished = e["role"] == "assistant"
 		c.replied = hasReply(e)
-		return c.signedBlocks(list(e["content"]))
+		if c.claudeProof {
+			return c.signedBlocks(list(e["content"]))
+		}
+		return ""
 	}
 	// A string in a user message or an arbitrary signature-shaped event
 	// does not prove that the *response* includes a signed thinking block.
@@ -538,7 +521,7 @@ func (c *trajectoryCheck) claude(e object) string {
 		c.thinking = map[string]bool{}
 	case "content_block_start":
 		block := asObject(e["content_block"])
-		if block["type"] == "thinking" {
+		if c.claudeProof && block["type"] == "thinking" {
 			if !c.started || key == "" {
 				return "signature"
 			}
@@ -551,6 +534,9 @@ func (c *trajectoryCheck) claude(e object) string {
 		delta := asObject(e["delta"])
 		switch delta["type"] {
 		case "signature_delta":
+			if !c.claudeProof {
+				break
+			}
 			if _, open := c.thinking[key]; !open || !nonblank(delta["signature"]) {
 				return "signature"
 			}
@@ -592,7 +578,7 @@ func (c *trajectoryCheck) chat(e object) string {
 			return "safety"
 		}
 		c.replied = c.replied || hasReply(m)
-		if c.family == ty2 {
+		if c.claudeProof {
 			for _, blocks := range [][]any{list(m["content"]), list(m["thinking_blocks"])} {
 				if why := c.signedBlocks(blocks); why != "" {
 					return why
@@ -612,9 +598,6 @@ func (c *trajectoryCheck) chat(e object) string {
 }
 
 func (c *trajectoryCheck) vertex(e object) string {
-	if name, ok := e["modelVersion"]; ok && name != c.meta.ModelName {
-		return "model"
-	}
 	if asObject(e["promptFeedback"])["blockReason"] != nil {
 		return "safety"
 	}
@@ -649,19 +632,14 @@ func (c *trajectoryCheck) response(e object) string {
 	if e["error"] != nil || e["type"] == "error" {
 		return "incomplete"
 	}
-	if c.family == ty1 && hasMedia(e) {
+	if c.gptProof && hasMedia(e) {
 		return "media"
-	}
-	for _, obj := range []object{e, asObject(e["message"]), asObject(e["response"])} {
-		if name, ok := obj["model"]; ok && name != c.meta.ModelName {
-			return "model"
-		}
 	}
 	switch c.meta.Protocol {
 	case "OPENAI_RESPONSES":
-		return c.gpt(e)
+		return c.responses(e)
 	case "ANTHROPIC":
-		return c.claude(e)
+		return c.messages(e)
 	case "OPENAI":
 		return c.chat(e)
 	case "VERTEX":
@@ -674,7 +652,7 @@ func (c *trajectoryCheck) finish() string {
 	if !c.finished || !c.replied {
 		return "incomplete"
 	}
-	if c.family == ty2 && !c.signed {
+	if c.claudeProof && !c.signed {
 		return "signature"
 	}
 	return ""
@@ -691,9 +669,11 @@ func (c Candidate) Qualify() (Record, string) {
 }
 
 func (r Record) screen() (Record, string) {
-	c := trajectoryCheck{family: currentFamily(r.Meta.ModelName), meta: r.Meta, stream: r.Meta.RequestMode == "STREAM"}
-	if c.family == "" {
-		return Record{}, "inactive_model"
+	name := modelLeaf(r.Meta.ModelName)
+	c := trajectoryCheck{
+		meta: r.Meta, stream: r.Meta.RequestMode == "STREAM",
+		gptProof:    r.Meta.Protocol == "OPENAI_RESPONSES" && strings.HasPrefix(name, "gpt-"),
+		claudeProof: (r.Meta.Protocol == "ANTHROPIC" || r.Meta.Protocol == "OPENAI") && strings.HasPrefix(name, "claude-"),
 	}
 	body, err := common.DecodeUniqueJSON(r.Request)
 	req := asObject(body)

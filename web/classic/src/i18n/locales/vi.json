@@ -53,7 +53,7 @@
     "Incomplete model reply": "Phản hồi mô hình chưa hoàn chỉnh",
     "Content safety check failed": "Không vượt qua kiểm tra an toàn nội dung",
     "Could not mask safely": "Không thể che thông tin an toàn",
-    "GPT, Claude and Gemini · At least two user turns and one matched tool result. Automatic masking is only a first pass.": "GPT, Claude và Gemini · Tối thiểu hai lượt người dùng và một lệnh gọi công cụ có kết quả tương ứng. Tự động che dữ liệu chỉ là bước sơ bộ.",
+    "All models · At least two user turns and one matched tool result. Automatic masking is only a first pass.": "Tất cả mô hình · Tối thiểu hai lượt người dùng và một lệnh gọi công cụ có kết quả tương ứng. Tự động che dữ liệu chỉ là bước sơ bộ.",
     "Invalid response ID": "ID phản hồi không hợp lệ",
     "Incomplete token usage": "Thiếu số token",
     "Invalid model": "Mô hình không hợp lệ",

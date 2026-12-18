@@ -53,7 +53,7 @@
     "Incomplete model reply": "Неполный ответ модели",
     "Content safety check failed": "Проверка безопасности контента не пройдена",
     "Could not mask safely": "Безопасное маскирование невозможно",
-    "GPT, Claude and Gemini · At least two user turns and one matched tool result. Automatic masking is only a first pass.": "GPT, Claude и Gemini · Нужно не менее двух реплик пользователя и одного вызова инструмента с результатом. Автоматическое маскирование предварительное.",
+    "All models · At least two user turns and one matched tool result. Automatic masking is only a first pass.": "Все модели · Не менее двух реплик пользователя и одного вызова инструмента с результатом. Автоматическая маскировка предварительная.",
     "Invalid response ID": "Неверный ID ответа",
     "Incomplete token usage": "Ошибочные данные о токенах",
     "Invalid model": "Неверная модель",

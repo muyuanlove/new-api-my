@@ -127,7 +127,7 @@ func (a *Archive) write(date string, maxRecords int, limit int64, fetch Fetch) e
 func (r Record) add(tw *tar.Writer, date string) error {
 	m := r.Meta
 	if _, err := time.Parse(TimeLayout, m.RequestTime); err != nil || !validRequestID(m.Protocol, m.RequestID) || m.ProviderCode != ProviderCode ||
-		!ValidPlatform(m.Platform) || m.HTTPStatus < 100 || m.HTTPStatus > 599 || m.InputTokens < 0 || m.OutputTokens < 0 || m.ModelName == "" {
+		!ValidPlatform(m.Platform) || m.HTTPStatus < 100 || m.HTTPStatus > 599 || m.InputTokens < 0 || m.OutputTokens < 0 || strings.TrimSpace(m.ModelName) == "" {
 		return errors.New("invalid delivery metadata")
 	}
 	switch m.Protocol {
@@ -142,7 +142,7 @@ func (r Record) add(tw *tar.Writer, date string) error {
 	if err != nil {
 		return err
 	}
-	if _, reason := checkRequest(r.Request, m.Protocol, m.ModelName); reason != "" {
+	if _, _, reason := checkRequest(r.Request, m.ModelName); reason != "" {
 		return errors.New("invalid business request")
 	}
 	name := "biz_response.json"

@@ -53,7 +53,7 @@
     "Incomplete model reply": "Réponse du modèle incomplète",
     "Content safety check failed": "Contenu refusé pour des raisons de sécurité",
     "Could not mask safely": "Masquage sûr impossible",
-    "GPT, Claude and Gemini · At least two user turns and one matched tool result. Automatic masking is only a first pass.": "GPT, Claude et Gemini · Au moins deux tours utilisateur et un appel d’outil avec son résultat. Le masquage automatique est préliminaire.",
+    "All models · At least two user turns and one matched tool result. Automatic masking is only a first pass.": "Tous les modèles · Au moins deux tours utilisateur et un appel d’outil avec son résultat. Le masquage automatique est préliminaire.",
     "Invalid response ID": "ID de réponse invalide",
     "Incomplete token usage": "Nombre de jetons incomplet",
     "Invalid model": "Modèle invalide",

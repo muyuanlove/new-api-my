@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"os"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -42,11 +41,11 @@ func attachConversationSFTP(log *model.ConversationLog, s relaycommon.Conversati
 	if !ok {
 		return
 	}
+	// Use the gateway's resolved upstream identity even when a provider
+	// returns a different snapshot name. Never gate on a model catalogue.
+	modelName := firstNonEmpty(strings.TrimSpace(log.UpstreamModelName), strings.TrimSpace(log.ModelName))
 	if cfg.AutoDetect {
-		policy.Platform = monthdelivery.PlatformForModel(log.UpstreamModelName)
-		if policy.Platform == "" {
-			return
-		}
+		policy.Platform = monthdelivery.PlatformForRequest(log.FinalRequestFormat, modelName)
 		switch channelType {
 		case constant.ChannelTypeAzure:
 			policy.Platform = "azure"
@@ -59,8 +58,6 @@ func attachConversationSFTP(log *model.ConversationLog, s relaycommon.Conversati
 				policy.Platform = "aws"
 			}
 		}
-	} else if !slices.Contains(policy.Models, log.UpstreamModelName) {
-		return
 	}
 	// Never deliver an internally inferred conversation key (or a user ID)
 	// as an explicit session ID. Convert also checks client_metadata.session_id.
@@ -74,7 +71,7 @@ func attachConversationSFTP(log *model.ConversationLog, s relaycommon.Conversati
 	}
 	log.Delivery = &monthdelivery.Candidate{
 		Scope: cfg.Scope, Request: s.UpstreamRequestBody, Response: s.UpstreamResponseBodyRaw,
-		Format: log.FinalRequestFormat, Platform: policy.Platform, Model: log.UpstreamModelName,
+		Format: log.FinalRequestFormat, Platform: policy.Platform, Model: modelName,
 		Status: s.StatusCode, SessionID: sessionID, CompletedAt: completed,
 		Stream: log.IsStream, Truncated: s.Truncated,
 	}

@@ -118,7 +118,7 @@ test('backfill keeps both dates; failed refresh preserves returned package and r
   expect(screen.getByText('/upload/2026-12-17/')).toBeTruthy();
   expect(screen.getByText('Invalid response ID')).toBeTruthy();
   expect(
-    screen.getByText(/Automatic masking is only a first pass/),
+    screen.getByText(/All models .*Automatic masking is only a first pass/),
   ).toBeTruthy();
   expect(screen.getByText('Fewer than two user turns')).toBeTruthy();
   expect(screen.getByText('No matched tool call and result')).toBeTruthy();

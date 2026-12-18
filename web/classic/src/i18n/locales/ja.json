@@ -53,7 +53,7 @@
     "Incomplete model reply": "モデルの応答が不完全です",
     "Content safety check failed": "コンテンツ安全性チェックに不合格",
     "Could not mask safely": "安全にマスキングできません",
-    "GPT, Claude and Gemini · At least two user turns and one matched tool result. Automatic masking is only a first pass.": "GPT、Claude、Gemini · 2ターン以上のユーザー対話と、少なくとも1組のツール呼び出しと結果が必要です。自動マスキングは一次処理のみです。",
+    "All models · At least two user turns and one matched tool result. Automatic masking is only a first pass.": "すべてのモデル · 2ターン以上のユーザー対話と、少なくとも1組のツール呼び出しと結果が必要です。自動マスキングは一次処理のみです。",
     "Invalid response ID": "応答 ID 不正",
     "Incomplete token usage": "トークン数の欠落または不正",
     "Invalid model": "モデル名不正",

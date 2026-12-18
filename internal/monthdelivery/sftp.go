@@ -25,8 +25,10 @@ import (
 )
 
 type Policy struct {
-	Platform string   `json:"platform"`
-	Models   []string `json:"models"`
+	Platform string `json:"platform"`
+	// Legacy scope salt only: keep queued batches reachable when upgrading an
+	// existing file policy. This field is never consulted for admission.
+	Models []string `json:"models,omitempty"`
 }
 
 // Delivery mode, host pin and authorized channels are operator policy only.
@@ -71,13 +73,8 @@ func LoadConfig(filename string) (Config, error) {
 		return Config{}, errors.New("missing delivery recipient or policy")
 	}
 	for id, p := range c.Channels {
-		if id <= 0 || !ValidPlatform(p.Platform) || len(p.Models) == 0 {
+		if id <= 0 || !ValidPlatform(p.Platform) {
 			return Config{}, errors.New("invalid delivery policy")
-		}
-		for _, m := range p.Models {
-			if strings.TrimSpace(m) == "" || strings.Contains(m, "*") {
-				return Config{}, errors.New("invalid official model")
-			}
 		}
 	}
 	if c.Mode != "queue" {

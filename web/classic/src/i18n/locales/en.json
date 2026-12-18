@@ -53,7 +53,7 @@
     "Incomplete model reply": "Incomplete model reply",
     "Content safety check failed": "Content safety check failed",
     "Could not mask safely": "Could not mask safely",
-    "GPT, Claude and Gemini · At least two user turns and one matched tool result. Automatic masking is only a first pass.": "GPT, Claude and Gemini · At least two user turns and one matched tool result. Automatic masking is only a first pass.",
+    "All models · At least two user turns and one matched tool result. Automatic masking is only a first pass.": "All models · At least two user turns and one matched tool result. Automatic masking is only a first pass.",
     "Invalid response ID": "Invalid response ID",
     "Incomplete token usage": "Incomplete token usage",
     "Invalid model": "Invalid model",

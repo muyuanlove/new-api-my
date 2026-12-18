@@ -7,7 +7,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"time"
 
@@ -86,16 +85,13 @@ func fromSource(line []byte, policy Policy) (Record, string) {
 	if source.Synthetic || source.Test || source.Batch || len(source.BatchID) > 0 && string(source.BatchID) != "null" {
 		return Record{}, "bulk"
 	}
-	var req struct {
-		Model string `json:"model"`
-	}
-	if common.Unmarshal(source.Request, &req) != nil {
-		return Record{}, "model"
-	}
-	c := Candidate{Request: source.Request, Model: req.Model, Status: source.Status, SessionID: source.SessionID, Platform: policy.Platform, Response: source.Response}
+	c := Candidate{Request: source.Request, Status: source.Status, SessionID: source.SessionID, Platform: policy.Platform, Response: source.Response}
 	route, _, _ := strings.Cut(strings.TrimSpace(source.Path), "?")
 	route = strings.TrimRight(route, "/")
-	if strings.Contains(route, "/batches") || strings.Contains(route, ":batchGenerateContent") {
+	// Model names may contain provider names, slashes, colons or words like
+	// "batches". Detect the endpoint from the API path and terminal action.
+	api, target, hasModelPath := strings.Cut(route, "/models/")
+	if strings.Contains(api, "/batches") || strings.HasSuffix(route, ":batchGenerateContent") {
 		return Record{}, "bulk"
 	}
 	switch {
@@ -103,22 +99,19 @@ func fromSource(line []byte, policy Policy) (Record, string) {
 		c.Format = "openai_responses"
 	case route == "/v1/chat/completions" || route == "/chat/completions":
 		c.Format = "openai"
-	case strings.HasSuffix(route, "/messages") || strings.Contains(route, "anthropic"):
+	case strings.HasSuffix(route, "/messages") || strings.Contains(api, "anthropic"):
 		c.Format = "claude"
-	case strings.Contains(route, "vertex") || strings.HasSuffix(route, ":generateContent") || strings.HasSuffix(route, ":streamGenerateContent"):
+	case strings.HasSuffix(route, ":generateContent") || strings.HasSuffix(route, ":streamGenerateContent") || strings.Contains(api, "vertex"):
 		c.Format = "gemini"
-		if _, tail, ok := strings.Cut(route, "/models/"); ok {
-			model, action, split := strings.Cut(tail, ":")
-			if !split || strings.Contains(model, "/") || (action != "generateContent" && action != "streamGenerateContent") || (c.Model != "" && c.Model != model) {
+		if hasModelPath {
+			end := strings.LastIndexByte(target, ':')
+			if end < 1 || (target[end+1:] != "generateContent" && target[end+1:] != "streamGenerateContent") {
 				return Record{}, "model"
 			}
-			c.Model = model
+			c.Model = target[:end]
 		}
 	default:
 		return Record{}, "protocol"
-	}
-	if !slices.Contains(policy.Models, c.Model) {
-		return Record{}, "model"
 	}
 	stamp := source.Completed
 	if stamp == "" {

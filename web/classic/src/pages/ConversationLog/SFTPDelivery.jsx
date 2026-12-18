@@ -415,7 +415,7 @@ export default function SFTPDelivery({ active }) {
           {stats.mode !== 'off' && (
             <Text type='secondary' className='block'>
               {t(
-                'GPT, Claude and Gemini · At least two user turns and one matched tool result. Automatic masking is only a first pass.',
+                'All models · At least two user turns and one matched tool result. Automatic masking is only a first pass.',
               )}
             </Text>
           )}

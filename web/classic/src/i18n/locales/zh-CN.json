@@ -53,7 +53,7 @@
     "Incomplete model reply": "模型回复不完整",
     "Content safety check failed": "未通过内容安全检查",
     "Could not mask safely": "无法安全脱敏",
-    "GPT, Claude and Gemini · At least two user turns and one matched tool result. Automatic masking is only a first pass.": "GPT、Claude、Gemini · 至少两轮用户交互，且至少一组工具调用有对应结果。自动脱敏仅作初筛。",
+    "All models · At least two user turns and one matched tool result. Automatic masking is only a first pass.": "所有模型 · 至少两轮用户交互，且至少一组工具调用有对应结果。自动脱敏仅作初筛。",
     "Invalid response ID": "响应 ID 不合规",
     "Incomplete token usage": "Token 用量缺失或无效",
     "Invalid model": "模型名不合规",

@@ -1,6 +1,7 @@
 package service
 
 import (
+	"archive/tar"
 	"compress/gzip"
 	"context"
 	"fmt"
@@ -1424,6 +1425,79 @@ func TestConversationSFTPIndependentDelivery(t *testing.T) {
 	assert.Zero(t, count)
 }
 
+func TestConversationSFTPAllModelsArchive(t *testing.T) {
+	setupConversationExportJobTestDB(t)
+	restoreConversationLogTestSettings(t)
+	prev := common.ConversationLogStoreConfigured
+	common.ConversationLogStoreConfigured = true
+	cfg := &monthdelivery.Config{Mode: "automatic", Scope: "all-models", AutoDetect: true,
+		Channels: map[int]monthdelivery.Policy{3: {Models: []string{"legacy-model"}}}}
+	old := deliveryConfig.Swap(cfg)
+	t.Cleanup(func() { deliveryConfig.Store(old); common.ConversationLogStoreConfigured = prev })
+	updateConversationLogTestSettings(t, map[string]string{"capture_enabled": "true", "async_write_enabled": "false"})
+	waitConversationLogCapacityStatus(t)
+	require.NoError(t, model.LOG_DB.AutoMigrate(&model.ConversationSFTPBatch{}, &model.ConversationSFTPItem{}, &model.ConversationSFTPReject{}))
+
+	// A single authorized channel may mix model families and protocols. The
+	// gateway's upstream name, wire alias and response snapshot can all differ.
+	want := map[string]string{}
+	for i, name := range []string{"gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-sol", "vendor/自定义:v2"} {
+		id := fmt.Sprintf("resp_%040x", i+1)
+		want[id] = name
+		request := strings.Replace(testSFTPGPT, "gpt-6-sol", "client-alias", 1)
+		if name == "vendor/自定义:v2" {
+			request = `{"model":"client-alias","input":` + testSFTPHistory + `}`
+		}
+		captureSFTPRequest(t, 3, types.RelayFormatOpenAIResponses, name, "/v1/responses", request,
+			`{"id":"`+id+`","model":"provider-snapshot","output":`+testSFTPOutput+`,"usage":{"input_tokens":8,"output_tokens":5}}`, false)
+	}
+	for i, name := range []string{"gpt-6.2-sol", "deepseek-v3", "GLM-5.3", "kimi-k3", "org/Qwen3.5:latest"} {
+		id := fmt.Sprintf("chatcmpl-demo%d", i)
+		want[id] = name
+		captureSFTPRequest(t, 3, types.RelayFormatOpenAI, name, "/v1/chat/completions",
+			`{"model":"client-alias","messages":`+testSFTPChat+`}`,
+			`{"id":"`+id+`","model":"provider-snapshot","choices":[{"message":{"role":"assistant","content":"Done."},"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"completion_tokens":3}}`, false)
+	}
+	want["msg_01Custom"] = "vendor/自定义:v2"
+	captureSFTPRequest(t, 3, types.RelayFormatClaude, want["msg_01Custom"], "/v1/messages",
+		`{"model":"client-alias","messages":`+testSFTPClaude+`}`,
+		`{"id":"msg_01Custom","model":"provider-snapshot","role":"assistant","content":[{"type":"text","text":"Done."}],"stop_reason":"end_turn","usage":{"input_tokens":8,"output_tokens":5}}`, false)
+
+	b, a, err := nextDelivery(t.Context(), *cfg, time.Now())
+	require.NoError(t, err)
+	require.NotNil(t, a)
+	defer a.Remove()
+	require.Equal(t, len(want), b.Records)
+	gz, err := gzip.NewReader(a.File)
+	require.NoError(t, err)
+	defer gz.Close()
+	tr := tar.NewReader(gz)
+	got := map[string]string{}
+	for {
+		h, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		require.NoError(t, err)
+		if h.Typeflag != tar.TypeReg {
+			continue
+		}
+		data, err := io.ReadAll(tr)
+		require.NoError(t, err)
+		switch filepath.Base(h.Name) {
+		case "metadata.json":
+			var meta monthdelivery.Metadata
+			require.NoError(t, common.Unmarshal(data, &meta))
+			got[meta.RequestID] = meta.ModelName
+		case "biz_request.json":
+			assert.Contains(t, string(data), `"model":"client-alias"`)
+		case "biz_response.json":
+			assert.Contains(t, string(data), `"model":"provider-snapshot"`)
+		}
+	}
+	assert.Equal(t, want, got)
+}
+
 func TestConversationSFTPNativeIDs(t *testing.T) {
 	setupConversationExportJobTestDB(t)
 	db := model.LOG_DB
@@ -1461,8 +1535,8 @@ func TestConversationSFTPNativeIDs(t *testing.T) {
 	} {
 		captureSFTPRequest(t, 2, types.RelayFormatGemini, "gemini-2.5-pro", "/v1beta/models/gemini-2.5-pro:generateContent", gemReq, gemResp, false, override)
 	}
-	gem(9, "gemini-2.5-pro", gemReq) // not an authorized channel
-	gem(2, "not-allowed", gemReq)    // model not in policy; no request.model to fall back to
+	gem(9, "gemini-2.5-pro", gemReq)      // not an authorized channel
+	gem(2, "vendor/any-model:v2", gemReq) // No request.model: preserve New API’s resolved model.
 	gem(2, "gemini-2.5-pro", `{"model":"different","contents":[]}`)
 	gem(2, "gemini-2.5-pro", gemReq)
 	gem(2, "gemini-2.5-pro", gemReq)
@@ -1477,7 +1551,7 @@ func TestConversationSFTPNativeIDs(t *testing.T) {
 		in, out                 int64
 	}{
 		{"msg_01Demo", "ANTHROPIC", "claude-opus-5", 8, 9},
-		{"gYm_X-123", "VERTEX", "gemini-2.5-pro", 3, 4},
+		{"gYm_X-123", "VERTEX", "vendor/any-model:v2", 3, 4},
 		{"chatcmpl-demoA", "OPENAI", "gemini-2.5-flash", 12, 3},
 	} {
 		got, err := monthdelivery.Decode(rows[i].Payload)
@@ -1498,7 +1572,7 @@ func TestConversationSFTPNativeIDs(t *testing.T) {
 	for _, r := range status.Rejects {
 		reasons[r.Reason] += r.Rejected
 	}
-	assert.Equal(t, map[string]int64{"model": 1, "duplicate": 1}, reasons)
+	assert.Equal(t, map[string]int64{"rounds": 1, "duplicate": 2}, reasons)
 	var marked int64
 	require.NoError(t, db.Model(&model.ConversationLog{}).Where("exported_at > ?", 0).Count(&marked).Error)
 	assert.Zero(t, marked)
@@ -1524,15 +1598,15 @@ func TestConversationSFTPOperator(t *testing.T) {
 		require.NoError(t, out.Close())
 		return f
 	}
-	raw := write("ok", line(1)+line(2))
+	raw := write("ok", strings.Replace(line(1), "gpt-6-sol", "gpt-6.3-astra", 1)+strings.Replace(line(2), "gpt-6-sol", "vendor/custom", 1))
 	single := write("single", line(1))
 	foreign := write("wrong", line(1)+line(4))
 	malformed := write("invalid", line(1)+strings.Replace(line(2), `"input_tokens":2`, `"input_tokens":"2"`, 1))
-	notAllowed := write("alias", strings.Replace(line(1), "gpt-6-sol", "alias", 1))
+	missingModel := write("missing-model", strings.Replace(line(1), "gpt-6-sol", "", 1))
 	run := func(args ...string) error { return runSFTPOperation(t.Context(), cfg, args, io.Discard) }
 	require.Error(t, run("import", "9", raw))
 	require.Error(t, run("import", "8", malformed))
-	require.Error(t, run("import", "8", notAllowed))
+	require.Error(t, run("import", "8", missingModel))
 	require.Error(t, run("import", "8", single, "9", single))
 	require.NoError(t, run("import", "8", raw))
 	require.Error(t, run("import", "8", raw))
@@ -1570,7 +1644,7 @@ func TestConversationSFTPOperator(t *testing.T) {
 	require.NoError(t, err)
 	assert.Zero(t, stats.Pending)
 	assert.EqualValues(t, 1, stats.Returned)
-	corrected := write("corrected", strings.ReplaceAll(line(1)+line(2), `"output_tokens":4`, `"output_tokens":9`))
+	corrected := write("corrected", strings.ReplaceAll(strings.ReplaceAll(line(1)+line(2), `"output_tokens":4`, `"output_tokens":9`), "gpt-6-sol", "gpt-6.3-astra"))
 	second := write("second", strings.ReplaceAll(line(2), `"output_tokens":4`, `"output_tokens":9`))
 	require.Error(t, run("correct", id, "8", single, "9", second))
 	require.NoError(t, run("correct", id, "8", single, "8", second))
@@ -1787,7 +1861,10 @@ func TestConversationSFTPDashboardLifecycle(t *testing.T) {
 		assert.Nil(t, insert(id, "gpt-6-sol", 0))
 	}
 	for _, name := range []string{"glm-5.3", "kimi-k3", "gpt-6-unknown", "unknown"} {
-		assert.Nil(t, insert(1, name, 0))
+		candidate := insert(1, name, 0)
+		require.NotNil(t, candidate)
+		assert.Equal(t, name, candidate.Model)
+		assert.Equal(t, "openai", candidate.Platform)
 	}
 	// Existing unconfirmed publication is a durable fence. Never perform
 	// network I/O in this database test, including after sender restart.

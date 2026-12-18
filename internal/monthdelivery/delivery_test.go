@@ -63,7 +63,16 @@ func TestDeliveryStrictAdmission(t *testing.T) {
 	_, why = c.Convert()
 	assert.Equal(t, "truncated", why)
 	c = sample(2)
-	c.Model = "alias"
+	c.Model = "upstream/actual:v2"
+	r, why := c.Convert()
+	require.Empty(t, why)
+	assert.Equal(t, c.Model, r.Meta.ModelName)
+	assert.Equal(t, c.Request, r.Request)
+	c.Model = ""
+	r, why = c.Convert()
+	require.Empty(t, why)
+	assert.Equal(t, "example", r.Meta.ModelName)
+	c.Request = []byte(`{"input":[]}`)
 	_, why = c.Convert()
 	assert.Equal(t, "model", why)
 	c = sample(3)
@@ -266,9 +275,13 @@ func TestDeliveryNativeGeminiSource(t *testing.T) {
 	policy := Policy{Platform: "vertex", Models: []string{"gemini-example"}}
 	for _, tc := range []struct{ name, route, req, reason string }{
 		{"vertex URL", "/v1/projects/test/locations/test/publishers/google/models/gemini-example:streamGenerateContent?alt=sse", `{"contents":[]}`, ""},
-		{"not allowed", "/v1beta/models/other:streamGenerateContent", `{"contents":[]}`, "model"},
-		{"alias not allowed", "/v1beta/models/gemini-example:streamGenerateContent", `{"model":"alias"}`, "model"},
-		{"null model", "/v1beta/models/gemini-example:streamGenerateContent", `{"model":null}`, "model"},
+		{"unlisted", "/v1beta/models/other:streamGenerateContent", `{"contents":[]}`, ""},
+		{"custom version", "/v1beta/models/team/other:v3:generateContent", `{"contents":[]}`, ""},
+		{"provider in model", "/v1beta/models/anthropic/alias:streamGenerateContent", `{"contents":[]}`, ""},
+		{"batch word in model", "/v1beta/models/batches-local:generateContent", `{"contents":[]}`, ""},
+		{"real batch endpoint", "/v1beta/models/alias:batchGenerateContent", `{"contents":[]}`, "bulk"},
+		{"alias in body", "/v1beta/models/gemini-example:streamGenerateContent", `{"model":"alias"}`, ""},
+		{"null model with route", "/v1beta/models/gemini-example:streamGenerateContent", `{"model":null}`, ""},
 		{"no trusted name", "/v1beta/models/:streamGenerateContent", `{"contents":[]}`, "model"},
 		{"no fallback for Chat", "/v1/chat/completions", `{"messages":[]}`, "model"},
 	} {
@@ -283,7 +296,8 @@ func TestDeliveryNativeGeminiSource(t *testing.T) {
 			require.Equal(t, tc.reason, reason)
 			if tc.reason == "" {
 				assert.Equal(t, "g-Native_15", r.Meta.RequestID)
-				assert.Equal(t, "gemini-example", r.Meta.ModelName)
+				_, tail, _ := strings.Cut(tc.route, "/models/")
+				assert.Equal(t, tail[:strings.LastIndexByte(tail, ':')], r.Meta.ModelName)
 				assert.Equal(t, "STREAM", r.Meta.RequestMode)
 				assert.JSONEq(t, tc.req, string(r.Request))
 			}
@@ -503,9 +517,11 @@ func TestDeliveryConfigRecipientAndScope(t *testing.T) {
 	narrower, err := load()
 	require.NoError(t, err)
 	assert.NotEqual(t, first.Scope, narrower.Scope)
-	cfg.Channels[4] = Policy{Platform: "azure", Models: []string{"*"}}
-	_, err = load()
-	require.Error(t, err)
+	for _, models := range [][]string{nil, {}, {"*"}, {"arbitrary/alias"}} {
+		cfg.Channels[4] = Policy{Platform: "azure", Models: models}
+		_, err = load()
+		require.NoError(t, err)
+	}
 	cfg.Mode = "invalid"
 	_, err = load()
 	require.Error(t, err)
@@ -520,11 +536,11 @@ const chatHistory = firstTurn + `,{"role":"assistant","tool_calls":[{"id":"c1","
 func trajectoryFixture(model string) Candidate {
 	c := sample(17)
 	c.Model = model
-	switch currentFamily(model) {
-	case ty1:
+	switch {
+	case strings.HasPrefix(model, "gpt-"):
 		c.Request = []byte(`{"model":"` + model + `","store":false,"include":["reasoning.encrypted_content"],"prompt_cache_key":"cache-1","reasoning":{"effort":"high","mode":"pro"},"input":[{"type":"reasoning","encrypted_content":"opaque-history"},` + gptHistory + `]}`)
 		c.Response = []byte(`{"id":"resp_0123456789012345678901234567890123456789","model":"` + model + `","output":[{"type":"reasoning","encrypted_content":"opaque-output"},{"role":"assistant","content":[{"type":"output_text","text":"The new schedule is earlier."}]}],"usage":{"input_tokens":16,"output_tokens":5}}`)
-	case ty2:
+	case strings.HasPrefix(model, "claude-"):
 		c.Platform, c.Format = "anthropic", "claude"
 		c.Request = []byte(`{"model":"` + model + `","messages":[` + claudeHistory + `]}`)
 		c.Response = []byte(`{"id":"msg_demo","role":"assistant","model":"` + model + `","content":[{"type":"thinking","signature":"fixture-proof"},{"type":"text","text":"Dates changed."}],"usage":{"input_tokens":16,"output_tokens":5}}`)
@@ -553,9 +569,13 @@ func TestDeliveryTrajectoryContract(t *testing.T) {
 			assert.Equal(t, c.Response, r.Response)
 		})
 	}
-	for _, model := range []string{"gpt-6.2-sol", "TY160 large", "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6", "claude-fable-5-2", "glm-5.3", "kimi-k3", "glm-5.3-flash", "kimi-k3-flash", "unknown"} {
-		_, why := screenFixture(t, trajectoryFixture(model))
-		assert.Equal(t, "inactive_model", why, model)
+	for _, model := range []string{"gpt-6.2-sol", "gpt-6.3-astra", "gpt-6.1-sol", "deepseek-v3", "org/Qwen3.5:latest", "自定义模型/线上-v2", "TY160 large", "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6", "claude-fable-5-2", "glm-5.3", "kimi-k3", "glm-5.3-flash", "kimi-k3-flash", "unknown"} {
+		c := trajectoryFixture(model)
+		r, why := c.Qualify()
+		require.Empty(t, why, model)
+		assert.Equal(t, model, r.Meta.ModelName)
+		assert.Equal(t, c.Request, r.Request)
+		assert.Equal(t, c.Response, r.Response)
 	}
 	for _, tc := range []struct {
 		name, model, from, to, reason string
@@ -581,9 +601,11 @@ func TestDeliveryTrajectoryContract(t *testing.T) {
 		{"tool result not user", "claude-opus-5", `"List the exact changes."`, `[{"type":"tool_result","content":"ok"}]`, "rounds", false},
 		{"empty user", "claude-opus-5", `"List the exact changes."`, `" "`, "rounds", false},
 		{"no response content", "claude-opus-5", "Dates changed.", "", "incomplete", true},
+		{"new GPT encrypted output required", "gpt-6.3-astra", "opaque-output", "", "encrypted", true},
+		{"new Claude signature required", "claude-fable-5-2", "fixture-proof", " ", "signature", true},
 		{"signature required", "claude-opus-5", "fixture-proof", " ", "signature", true},
 		{"wrong block", "claude-opus-5", "thinking", "text", "signature", true},
-		{"response model mismatch", "gemini-2.5-pro", "gemini-2.5-pro", "gemini-2.5-flash", "model", true},
+		{"response snapshot differs", "gemini-2.5-pro", "gemini-2.5-pro", "gemini-2.5-flash", "", true},
 		{"response not finished", "gemini-2.5-pro", `"stop"`, `"length"`, "incomplete", true},
 		{"explicit synthetic", "gpt-6-sol", `"store":false`, `"store":false,"synthetic":true`, "bulk", false},
 		{"duplicate keys", "gpt-6-sol", `"store":false`, `"store":true,"store":false`, "request", false},
@@ -674,8 +696,10 @@ func TestDeliveryTrajectoryGemini(t *testing.T) {
 	assert.Contains(t, string(r.Response), "opaque-12345678901")
 	assert.Equal(t, 2, strings.Count(string(r.Response), "\n"))
 	c.Response = []byte(strings.Replace(string(c.Response), "gemini-2.5-pro", "gemini-2.5-flash", 1))
-	_, why = c.Qualify()
-	assert.Equal(t, "model", why)
+	r, why = c.Qualify()
+	require.Empty(t, why)
+	assert.Equal(t, c.Model, r.Meta.ModelName)
+	assert.Contains(t, string(r.Response), "gemini-2.5-flash")
 	c.Response = []byte("data: " + last + "\r\n\r\n")
 	c.Request = []byte(strings.Replace(req, `"text":"Continue"`, `"functionResponse":{"response":{"ok":true}}`, 1))
 	_, why = c.Qualify()
