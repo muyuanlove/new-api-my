@@ -308,7 +308,8 @@ func RecordConversationLogAfterConsume(ctx *gin.Context, relayInfo *relaycommon.
 	if len(requestBody) == 0 {
 		requestBody = snapshot.ClientRequestBody
 	}
-	responseBody, reconstructionReasons := reconstructResponseBody(provider, snapshot.UpstreamResponseBodyRaw, relayInfo.IsStream)
+	var streamMeta claudeStreamMetadata
+	responseBody, reconstructionReasons := reconstructCapturedResponse(provider, snapshot.UpstreamResponseBodyRaw, relayInfo.IsStream, &streamMeta)
 	if responseBody == "" && !relayInfo.IsStream {
 		responseBody = strings.TrimSpace(string(snapshot.UpstreamResponseBodyRaw))
 	}
@@ -334,7 +335,7 @@ func RecordConversationLogAfterConsume(ctx *gin.Context, relayInfo *relaycommon.
 	}
 
 	sessionID, sessionIDSource, sessionIDConfidence := resolveConversationSessionID(ctx, provider, requestBody, relayInfo)
-	usageJSON := mustJSONString(map[string]interface{}{
+	usageFields := map[string]any{
 		"usage":                    usage,
 		"quota":                    summary.Quota,
 		"prompt_tokens":            summary.PromptTokens,
@@ -345,7 +346,11 @@ func RecordConversationLogAfterConsume(ctx *gin.Context, relayInfo *relaycommon.
 		"final_request_format":     relayInfo.GetFinalRequestRelayFormat(),
 		"other":                    other,
 		"node_name":                common.NodeName,
-	})
+	}
+	if len(reconstructionReasons) == 0 && len(streamMeta.thinkingEstimates) > 0 {
+		usageFields["claude_thinking_estimates"] = streamMeta.thinkingEstimates
+	}
+	usageJSON := mustJSONString(usageFields)
 
 	// Decide which raw per-stage capture fields to persist. By default we drop
 	// them: the export pipeline reads only request_body/response_body, and the
@@ -1069,6 +1074,10 @@ func normalizeConversationSessionID(value string) string {
 }
 
 func reconstructResponseBody(provider string, raw []byte, isStream bool) (string, []string) {
+	return reconstructCapturedResponse(provider, raw, isStream, nil)
+}
+
+func reconstructCapturedResponse(provider string, raw []byte, isStream bool, meta *claudeStreamMetadata) (string, []string) {
 	trimmed := strings.TrimSpace(string(raw))
 	if trimmed == "" {
 		return "", []string{"response_body_empty"}
@@ -1086,7 +1095,7 @@ func reconstructResponseBody(provider string, raw []byte, isStream bool) (string
 	}
 	switch provider {
 	case "anthropic":
-		return reconstructClaudeStream(chunks)
+		return reconstructClaudeStream(chunks, meta)
 	case "google":
 		return reconstructGeminiStream(chunks)
 	default:

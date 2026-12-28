@@ -8,6 +8,12 @@ import (
 	"github.com/QuantumNous/new-api/common"
 )
 
+// Progress estimates belong to the stream, not to the signed content block or
+// cumulative message usage. Keep each block's events in order, including null.
+type claudeStreamMetadata struct {
+	thinkingEstimates map[int][]any
+}
+
 // Keep the upstream block, including opaque fields such as redacted_thinking.data.
 // Builders are scoped to one index: signatures must never move between blocks.
 type claudeStreamBlock struct {
@@ -15,12 +21,34 @@ type claudeStreamBlock struct {
 	fragments      map[string]*strings.Builder
 	closed         bool
 	signatureParts map[string]bool
+	estimates      []any // nil or a validated JSON integer per estimate event
 }
 
 func (b *claudeStreamBlock) appendDelta(delta map[string]any) bool {
 	kind, typed := delta["type"].(string)
+	fields := len(delta)
+	if estimate, present := delta["estimated_tokens"]; present {
+		text, ok := delta["thinking"].(string)
+		if kind != "thinking_delta" || fields != 3 || !ok {
+			return false
+		}
+		if estimate != nil {
+			n, ok := estimate.(common.JSONNumber)
+			count, err := n.Int64()
+			if !ok || err != nil || count < 0 {
+				return false
+			}
+		}
+		b.estimates = append(b.estimates, estimate)
+		// Redacted blocks can carry estimate-only updates. Never add a
+		// plaintext field to the original opaque block.
+		if b.value["type"] == "redacted_thinking" {
+			return text == ""
+		}
+		fields--
+	}
 	// An unfamiliar extension must not disappear during a successful reconstruction.
-	if len(delta) != 1 && !(typed && len(delta) == 2) {
+	if fields != 1 && !(typed && fields == 2) {
 		return false
 	}
 	field := ""
@@ -132,7 +160,7 @@ func (b *claudeStreamBlock) finish() bool {
 	return true
 }
 
-func reconstructClaudeStream(chunks []string) (string, []string) {
+func reconstructClaudeStream(chunks []string, meta *claudeStreamMetadata) (string, []string) {
 	// Failure keeps the raw response in the log instead of exporting a partial message.
 	invalid := []string{"stream_reconstruction_invalid_json"}
 	incomplete := []string{"stream_reconstruction_incomplete"}
@@ -288,6 +316,12 @@ func reconstructClaudeStream(chunks []string) (string, []string) {
 		b := blocks[i]
 		if b == nil || (!b.closed && (!legacy || (b.value["type"] != "text" && b.value["type"] != "tool_use"))) || !b.finish() {
 			return "", incomplete
+		}
+		if meta != nil && len(b.estimates) > 0 {
+			if meta.thinkingEstimates == nil {
+				meta.thinkingEstimates = make(map[int][]any)
+			}
+			meta.thinkingEstimates[i] = b.estimates
 		}
 		content[i] = b.value
 	}

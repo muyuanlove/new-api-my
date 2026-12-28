@@ -58,6 +58,84 @@ func TestClaudeStreamPreservesMessage(t *testing.T) {
 	assert.Contains(t, body, "9007199254740993")
 }
 
+func TestClaudeStreamEstimatedTokens(t *testing.T) {
+	// The estimate is event metadata, not message content or billable usage.
+	// An estimate can follow an opaque redacted block without adding any text.
+	const first = `{"type":"thinking_delta","thinking":"\n B "}`
+	const replacement = `{"type":"thinking_delta","thinking":"\n B ","estimated_tokens":null}}
+
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"","estimated_tokens":150}}
+
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"","estimated_tokens":0}`
+	const closeRedacted = `data: {"type":"content_block_stop","index":1}`
+	const redacted = `data: {"type":"content_block_delta","index":1,"delta":{"type":"thinking_delta","thinking":"","estimated_tokens":300}}
+
+`
+	raw := strings.Replace(claudeFixture, first, replacement, 1)
+	raw = strings.Replace(raw, closeRedacted, redacted+closeRedacted, 1)
+	want, issues := reconstructResponseBody("anthropic", []byte(claudeFixture), true)
+	require.Empty(t, issues)
+	t.Run("preserve signed and redacted blocks", func(t *testing.T) {
+		body, reasons := reconstructResponseBody("anthropic", []byte(raw), true)
+		require.Empty(t, reasons)
+		require.Equal(t, want, body)
+	})
+	t.Run("empty thinking with estimate-only updates", func(t *testing.T) {
+		empty := strings.NewReplacer(`"thinking":" A"`, `"thinking":""`, `"thinking":"\n B "`, `"thinking":""`).Replace(raw)
+		got, reasons := reconstructResponseBody("anthropic", []byte(empty), true)
+		require.Empty(t, reasons)
+		expected := strings.Replace(want, `"thinking":" A\n B "`, `"thinking":""`, 1)
+		require.NotEqual(t, want, expected)
+		require.Equal(t, expected, got)
+	})
+	t.Run("capture, store, and export", func(t *testing.T) {
+		setupConversationExportJobTestDB(t)
+		restoreConversationLogTestSettings(t)
+		old := common.ConversationLogStoreConfigured
+		t.Cleanup(func() { common.ConversationLogStoreConfigured = old })
+		common.ConversationLogStoreConfigured = true
+		updateConversationLogTestSettings(t, map[string]string{"capture_enabled": "true", "async_write_enabled": "false", "retain_original_bodies": "false"})
+		waitConversationLogCapacityStatus(t)
+		captureSFTPRequest(t, 1, types.RelayFormatClaude, "claude", "/v1/messages", `{"model":"claude","stream":true,"messages":`+testSFTPClaude+`}`, raw, true)
+		var row model.ConversationLog
+		require.NoError(t, model.LOG_DB.First(&row).Error)
+		require.Equal(t, ConversationValidationValid, row.ValidationStatus)
+		require.Equal(t, want, row.ResponseBody)
+		require.Empty(t, row.UpstreamResponseBodyRaw)
+		var usage struct {
+			Estimates common.RawMessage `json:"claude_thinking_estimates"`
+		}
+		require.NoError(t, common.UnmarshalJsonStr(row.UsageJSON, &usage))
+		require.JSONEq(t, `{"0":[null,150,0],"1":[300]}`, string(usage.Estimates))
+		var out strings.Builder
+		ids, _, err := ExportConversationLogsJSONL(t.Context(), &out, model.ConversationLogQuery{}, conversation_log_setting.ExportModeAPIHijackJSONL)
+		require.NoError(t, err)
+		require.Equal(t, []int{row.Id}, ids)
+		var exported StrictAPIRecord
+		require.NoError(t, common.UnmarshalJsonStr(out.String(), &exported))
+		require.Equal(t, want, exported.ResponseBody)
+		require.NotContains(t, out.String(), "claude_thinking_estimates")
+		require.NotContains(t, out.String(), "estimated_tokens")
+	})
+	for _, tc := range []struct{ name, old, updated string }{
+		{"wrong estimate type", `"estimated_tokens":150`, `"estimated_tokens":"150"`},
+		{"negative estimate", `"estimated_tokens":150`, `"estimated_tokens":-1`},
+		{"fractional estimate", `"estimated_tokens":150`, `"estimated_tokens":0.1`},
+		{"unknown field", `"estimated_tokens":150`, `"estimated_tokens":150,"extra":null`},
+		{"nonempty redacted text", `"thinking":"","estimated_tokens":300`, `"thinking":"other","estimated_tokens":300`},
+		{"signature extension", `"signature":"ABC+"`, `"signature":"ABC+","estimated_tokens":150`},
+		{"unsigned thinking", `"signature_delta","signature"`, `"thinking_delta","thinking"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withError := strings.ReplaceAll(raw, tc.old, tc.updated)
+			require.NotEqual(t, raw, withError)
+			body, reasons := reconstructResponseBody("anthropic", []byte(withError), true)
+			require.NotEmpty(t, reasons)
+			require.Empty(t, body)
+		})
+	}
+}
+
 func TestClaudeStreamNoSilentLoss(t *testing.T) {
 	for _, last := range []string{
 		`{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"wrong-block"}}`,
