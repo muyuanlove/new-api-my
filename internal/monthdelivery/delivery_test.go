@@ -42,8 +42,8 @@ func records(t *testing.T, samples ...Candidate) Fetch {
 func TestDeliveryStrictAdmission(t *testing.T) {
 	for _, tc := range []struct{ name, old, new, reason string }{
 		{"float", "3,", "3.0,", "usage"}, {"negative", "3,", "-1,", "usage"}, {"null", "3,", "null,", "usage"}, {"string", "3,", `"3",`, "usage"},
-		{"foreign", "resp_", "chatcmpl-", "request_id"}, {"short", "resp_0", "resp_", "request_id"},
-		{"long", "resp_", "resp_" + strings.Repeat("a", 25), "request_id"},
+		{"traversal", "resp_", "../", "request_id"},
+		{"too long for directory", "resp_", strings.Repeat("a", 216), "request_id"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := sample(1)
@@ -232,6 +232,13 @@ func TestDeliveryNativeRoundTrip(t *testing.T) {
 		stream                                      bool
 		in, out                                     int64
 	}{
+		{"ResponsesVariant", "openai_responses", "openai", "OPENAI_RESPONSES", "resp_X7aQ_0123456789abcdef0123456789abcdef", `{"id":"resp_X7aQ_0123456789abcdef0123456789abcdef","usage":{"input_tokens":3,"output_tokens":2}}`, false, 3, 2},
+		{"ResponsesStreamVariant", "openai_responses", "openai", "OPENAI_RESPONSES", "resp_B2cd_0123456789abcdef0123456789abcdef", `data: {"response_id":"resp_B2cd_0123456789abcdef0123456789abcdef"}
+
+data: {"type":"response.completed","response":{"id":"resp_B2cd_0123456789abcdef0123456789abcdef","usage":{"input_tokens":5,"output_tokens":1}}}
+
+`, true, 5, 1},
+		{"OpaqueID", "openai_responses", "openai", "OPENAI_RESPONSES", "Z", `{"id":"Z","usage":{"input_tokens":1,"output_tokens":2}}`, false, 1, 2},
 		{"Chat", "openai", "openai", "OPENAI", chat, `{"id":"chatcmpl-Aa0123-z9","usage":{"prompt_tokens":12,"completion_tokens":0}}`, false, 12, 0},
 		{"ChatStream", "openai", "azure", "OPENAI", "chatcmpl-StreamQ42",
 			`data: {"id":"chatcmpl-StreamQ42","choices":[{"delta":{"content":"hi"}}],"usage":null}
@@ -321,11 +328,11 @@ data: {"responseId":"Z-test4_x9","usageMetadata":{"promptTokenCount":6,"candidat
 
 func TestDeliveryRejectUnsafeOrAmbiguousNativeIDs(t *testing.T) {
 	for _, tc := range []struct{ name, format, response, reason string }{
-		{"wrong protocol", "openai", `{"id":"msg_0123","usage":{"prompt_tokens":1,"completion_tokens":2}}`, "request_id"},
-		{"tool ID", "claude", `{"id":"toolu_abc","usage":{"input_tokens":1,"output_tokens":2}}`, "request_id"},
+		{"empty", "openai", `{"id":"","usage":{"prompt_tokens":1,"completion_tokens":2}}`, "request_id"},
+		{"blank", "claude", `{"id":"   ","usage":{"input_tokens":1,"output_tokens":2}}`, "request_id"},
 		{"path component", "claude", `{"id":"msg_a/../b","usage":{"input_tokens":1,"output_tokens":2}}`, "request_id"},
 		{"backslash", "openai", `{"id":"chatcmpl-a\\b","usage":{"prompt_tokens":1,"completion_tokens":2}}`, "request_id"},
-		{"missing suffix", "openai", `{"id":"chatcmpl-","usage":{"prompt_tokens":1,"completion_tokens":2}}`, "request_id"},
+		{"dot", "openai", `{"id":".","usage":{"prompt_tokens":1,"completion_tokens":2}}`, "request_id"},
 		{"invalid directory", "gemini", `{"responseId":"..","usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":2}}`, "request_id"},
 		{"control", "gemini", `{"responseId":"x\u0000y","usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":2}}`, "request_id"},
 		{"wrong field", "gemini", `{"id":"not-a-response-id","usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":2}}`, "request_id"},
@@ -1027,4 +1034,37 @@ func TestDeliverySwitchBoundToCredential(t *testing.T) {
 	cfg, err = RuntimeConfig("")
 	require.ErrorIs(t, err, ErrConnectionStorage)
 	require.Nil(t, cfg)
+}
+
+func TestDeliveryAuthoritativeResponseIDs(t *testing.T) {
+	c := trajectoryFixture("gpt-6-sol")
+	c.Stream = true
+	id := "resp_Q3t9_0123456789abcdef0123456789abcdef"
+	response := strings.Replace(string(c.Response), "resp_0123456789012345678901234567890123456789", id, 1)
+	for _, tc := range []struct{ name, extra, body, reason string }{
+		{"event and response", `"id":"evt_terminal",`, response, ""},
+		{"event alone", `"id":"evt_terminal",`, strings.Replace(response, `"id":`, `"other":`, 1), "request_id"},
+		{"conflicting responses", `"response_id":"different",`, response, "request_id"},
+		{"explicit response", `"id":"evt","response_id":"` + id + `",`, strings.Replace(response, `"id":`, `"other":`, 1), ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c.Response = []byte(`data: {"type":"response.completed",` + tc.extra + `"response":` + tc.body + "}\n\n")
+			r, why := c.Qualify()
+			require.Equal(t, tc.reason, why)
+			if why != "" {
+				return
+			}
+			require.Equal(t, id, r.Meta.RequestID)
+			assert.Equal(t, (Metadata{RequestID: id}).Key(), r.Meta.Key())
+			a, err := Build(t.TempDir(), "2026-12-17", 1, records(t, c))
+			require.NoError(t, err)
+			defer a.Remove()
+			gz, err := gzip.NewReader(a.File)
+			require.NoError(t, err)
+			defer gz.Close()
+			h, err := tar.NewReader(gz).Next()
+			require.NoError(t, err)
+			assert.Equal(t, id+"/", h.Name)
+		})
+	}
 }

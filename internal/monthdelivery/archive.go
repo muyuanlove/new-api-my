@@ -225,7 +225,7 @@ func (p *BatchBuffer) finish(limit int64) error {
 
 func (r Record) add(tw *tar.Writer, date string) error {
 	m := r.Meta
-	if _, err := time.Parse(TimeLayout, m.RequestTime); err != nil || !validRequestID(m.Protocol, m.RequestID) || m.ProviderCode != ProviderCode ||
+	if _, err := time.Parse(TimeLayout, m.RequestTime); err != nil || !validRequestID(m.RequestID) || m.ProviderCode != ProviderCode ||
 		!ValidPlatform(m.Platform) || m.HTTPStatus < 100 || m.HTTPStatus > 599 || m.InputTokens < 0 || m.OutputTokens < 0 || strings.TrimSpace(m.ModelName) == "" {
 		return errors.New("invalid delivery metadata")
 	}

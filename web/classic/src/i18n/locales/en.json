@@ -1,5 +1,16 @@
 {
   "translation": {
+    "Tool definition coverage": "Tool definition coverage",
+    "Checked records: {{value}}": "Checked records: {{value}}",
+    "Unchecked records: {{value}}": "Unchecked records: {{value}}",
+    "Definitions filled": "Definitions filled",
+    "Same session: {{value}}": "Same session: {{value}}",
+    "Other sessions: {{value}}": "Other sessions: {{value}}",
+    "No missing definitions": "No missing definitions",
+    "{{tools}} unresolved in {{records}} records": "{{tools}} unresolved in {{records}} records",
+    "Ambiguous: {{value}}": "Ambiguous: {{value}}",
+    "Incompatible: {{value}}": "Incompatible: {{value}}",
+    "Each missing tool name is counted once per checked record. Unresolved records are retained.": "Each missing tool name is counted once per checked record. Unresolved records are retained.",
     "SFTP connection": "SFTP connection",
     "Server address": "Server address",
     "Port": "Port",

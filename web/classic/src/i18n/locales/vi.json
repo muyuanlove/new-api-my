@@ -1,5 +1,16 @@
 {
   "translation": {
+    "Tool definition coverage": "Mức độ bổ sung định nghĩa công cụ",
+    "Checked records: {{value}}": "Bản ghi đã kiểm tra: {{value}}",
+    "Unchecked records: {{value}}": "Bản ghi chưa kiểm tra: {{value}}",
+    "Definitions filled": "Định nghĩa đã bổ sung",
+    "Same session: {{value}}": "Cùng phiên: {{value}}",
+    "Other sessions: {{value}}": "Phiên khác: {{value}}",
+    "No missing definitions": "Không thiếu định nghĩa",
+    "{{tools}} unresolved in {{records}} records": "Còn thiếu {{tools}} định nghĩa trong {{records}} bản ghi",
+    "Ambiguous: {{value}}": "Không rõ lựa chọn: {{value}}",
+    "Incompatible: {{value}}": "Không tương thích: {{value}}",
+    "Each missing tool name is counted once per checked record. Unresolved records are retained.": "Mỗi tên công cụ thiếu định nghĩa chỉ được tính một lần trong mỗi bản ghi đã kiểm tra. Bản ghi chưa bổ sung đủ vẫn được giữ lại.",
     "SFTP connection": "Kết nối SFTP",
     "Server address": "Địa chỉ máy chủ",
     "Port": "Cổng",

@@ -23,12 +23,92 @@ import { afterEach, expect, test, vi } from 'vitest';
 import './companion-semi-test-setup';
 import { api } from '@/lib/http-client';
 import S3UploadLogs from '../pages/ConversationLog/S3UploadLogs';
+import ExportJobs from '../pages/ConversationLog/ExportJobs';
 import { timestamp2string } from '../helpers';
 
 const originalAdapter = api.defaults.adapter;
 afterEach(() => {
   api.defaults.adapter = originalAdapter;
   vi.useRealTimers();
+});
+
+async function openToolReport(report) {
+  const job = {
+    job_id: 'tool-fill-local',
+    status: 'completed',
+    mode: 'api_hijack_jsonl',
+    quality_report_json: JSON.stringify(report),
+  };
+  api.defaults.adapter = async (config) => ({
+    data: {
+      success: true,
+      data: config.url.endsWith('/export_jobs')
+        ? { items: [job], total: 1 }
+        : job,
+    },
+    headers: {},
+    status: 200,
+    statusText: 'OK',
+    config,
+  });
+  render(<ExportJobs />);
+  fireEvent.click(await screen.findByRole('button', { name: /详情/ }));
+}
+
+test('job detail distinguishes repaired tool definitions from conflicts and unchecked records', async () => {
+  await openToolReport({
+    scope: 'api_tool_fill',
+    tool_fill: {
+      checked_records: 17,
+      unchecked_records: 1,
+      gap_records: 6,
+      missing_before: 8,
+      filled: 5,
+      same_session: 2,
+      cross_session: 3,
+      remaining: 3,
+      remaining_records: 2,
+      ambiguous: 1,
+      incompatible: 1,
+      fill_rate: 0.625,
+    },
+  });
+  const panel = await screen.findByRole('region', {
+    name: 'Tool definition coverage',
+  });
+  expect(panel).toHaveTextContent('5 / 8');
+  expect(panel).toHaveTextContent('62.5%');
+  expect(panel).toHaveTextContent('Same session: 2');
+  expect(panel).toHaveTextContent('Other sessions: 3');
+  expect(panel).toHaveTextContent('3 unresolved in 2 records');
+  expect(panel).toHaveTextContent('Unchecked records: 1');
+  expect(panel).toHaveTextContent('Ambiguous: 1');
+  expect(panel).toHaveTextContent('Incompatible: 1');
+});
+
+test('job detail does not claim a success percentage when nothing needed filling', async () => {
+  await openToolReport({
+    scope: 'api_tool_fill',
+    tool_fill: {
+      checked_records: 2,
+      missing_before: 0,
+      filled: 0,
+      remaining: 0,
+    },
+  });
+  const panel = await screen.findByRole('region', {
+    name: 'Tool definition coverage',
+  });
+  expect(panel).toHaveTextContent('No missing definitions');
+  expect(panel).not.toHaveTextContent('%');
+});
+
+test('an older API job without a saved tool report still has its original empty state', async () => {
+  await openToolReport(undefined);
+  expect(await screen.findByText(/API Hijack JSONL 不生成/)).toBeVisible();
+  expect(
+    screen.queryByRole('region', { name: 'Tool definition coverage' }),
+  ).toBeNull();
 });
 
 function listUploads(items) {

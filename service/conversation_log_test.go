@@ -1336,7 +1336,7 @@ func TestConversationSFTPIndependentDelivery(t *testing.T) {
 		require.NoError(t, db.AutoMigrate(&model.ConversationSFTPBatch{}, &model.ConversationSFTPItem{}, &model.ConversationSFTPReject{}))
 	}
 	migrate()
-	rid := "resp_" + strings.Repeat("b", 40)
+	rid := "resp_Q3t9_" + strings.Repeat("b", 32)
 	request := strings.TrimSuffix(testSFTPGPT, "}") + `,"stream":true}`
 	events := "event: response.created\r\ndata: " + `{"type":"response.created","response":{"id":"` + rid + `"}}` + "\r\n\r\ndata: " + `{"type":"response.completed","response":{"id":"` + rid + `","output":` + testSFTPOutput + `,"usage":{"input_tokens":8,"output_tokens":0}}}` + "\n\ndata: [DONE]\n\n"
 	send := func(channel int, body string) {
@@ -1345,8 +1345,8 @@ func TestConversationSFTPIndependentDelivery(t *testing.T) {
 	send(4, events)
 	send(3, events)
 	send(3, events)
-	send(3, strings.ReplaceAll(events, rid, "msg_unacceptable"))
-	send(3, strings.ReplaceAll(events, rid, "chatcmpl-bad"))
+	send(3, strings.ReplaceAll(events, rid, ""))
+	send(3, strings.ReplaceAll(events, rid, "../unsafe"))
 	migrate()
 	var logs []model.ConversationLog
 	require.NoError(t, db.Order("id ASC").Find(&logs).Error)

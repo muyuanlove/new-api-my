@@ -144,6 +144,7 @@ type TopManifest struct {
 }
 
 type ConversationExportQualityReport struct {
+	ToolFill         *ConversationToolFillStats        `json:"tool_fill,omitempty"`
 	Mode             string                            `json:"mode"`
 	Scope            string                            `json:"scope"`
 	Kind             string                            `json:"kind,omitempty"`
@@ -239,6 +240,9 @@ func ensureQualityAccumulatorByKind(accs map[string]*qualityPreflightAccumulator
 }
 
 func buildConversationExportQualityReport(mode string, preflight ConversationQualityPreflightReport, summary ConversationExportSummary, exportedSessions int64, groups map[string]sessionExportQualityGroup) *ConversationExportQualityReport {
+	if mode == conversation_log_setting.ExportModeAPIHijackJSONL && summary.ToolFill != nil {
+		return &ConversationExportQualityReport{Mode: mode, Scope: "api_tool_fill", GeneratedAt: common.GetTimestamp(), ToolFill: summary.ToolFill}
+	}
 	if mode != conversation_log_setting.ExportModeSessionJSONL {
 		return nil
 	}
@@ -798,6 +802,7 @@ func executeExportJob(ctx context.Context, job *model.ConversationExportJob) err
 	exportSummary.Mode = job.Mode
 	if job.Mode == conversation_log_setting.ExportModeAPIHijackJSONL {
 		exportSummary.APIExportableRecords = state.totalRecordCount
+		exportSummary.ToolFill = state.toolFill
 	}
 	exportSummary.SessionExportableSessions = state.totalSessionCount
 	if exportSummary.RejectedSessionsByReason == nil {
@@ -977,6 +982,7 @@ func executeExportJob(ctx context.Context, job *model.ConversationExportJob) err
 // seals those files and hands them to a bounded compressor pool, which streams
 // the gzip JSONL without ever holding the full payload in RAM.
 type shardWriterState struct {
+	toolFill         *ConversationToolFillStats
 	jobID            string
 	mode             string
 	trigger          string
@@ -2065,7 +2071,7 @@ type apiHijackScanPayload struct {
 	exportable bool
 	kind       string
 	line       []byte
-	tools      []SessionTool
+	tools      []apiToolDefinition
 	id         int
 	reqTime    int64
 	respTime   int64
@@ -2145,7 +2151,7 @@ func exportAPIHijackSharded(ctx context.Context, query model.ConversationLogQuer
 				err:        err,
 			}
 			if harvestTools {
-				payload.tools = extractSessionToolsFromRequestBody(item.Provider, requestBody)
+				payload.tools = declaredAPITools(requestBody)
 			}
 			return payload
 		}, state.live)
@@ -2165,7 +2171,7 @@ func exportAPIHijackSharded(ctx context.Context, query model.ConversationLogQuer
 			if pl.err != nil {
 				return pl.err
 			}
-			pool.addTools(pl.tools)
+			pool.addRecord(logs[i], pl.tools)
 			if err := spool.append(pl.kind, pl.line, pl.id, pl.reqTime, pl.respTime); err != nil {
 				return err
 			}
@@ -2331,7 +2337,11 @@ func replayAPIHijackKind(ctx context.Context, path, kind string, state *shardWri
 	// sequential (in id order) so shard boundaries stay byte-for-byte identical to
 	// the serial path. With fill inactive, stream appends one-by-one (no batch
 	// buffering) to keep peak memory low.
-	fillActive := !pool.empty()
+	// Even an empty pool must report unresolved calls when fill is enabled.
+	fillActive := pool != nil
+	if fillActive && state.toolFill == nil {
+		state.toolFill = &ConversationToolFillStats{}
+	}
 	if state != nil && state.live != nil {
 		if fillActive {
 			state.live.setPhase("tool_fill")
@@ -2379,19 +2389,25 @@ func replayAPIHijackKind(ctx context.Context, path, kind string, state *shardWri
 			return nil
 		}
 		if fillActive {
-			lines := make([][]byte, len(batch))
-			for i := range batch {
-				lines[i] = batch[i].data
-			}
-			var live *exportLiveJob
-			if state != nil {
-				live = state.live
-			}
-			filled := parallelMapTracked(lines, func(_ int, line []byte) []byte {
-				return applyCrossSessionToolFillToStrictRecordLine(line, pool)
-			}, live)
-			for i := range batch {
-				batch[i].data = filled[i]
+			// Each worker owns one line. Only the ordered consumer merges counts.
+			results := parallelMapTracked(batch, func(i int, row replayRecord) ConversationToolFillStats {
+				var record StrictAPIRecord
+				if err := common.Unmarshal(row.data, &record); err != nil {
+					return ConversationToolFillStats{UncheckedRecords: 1}
+				}
+				original := record.RequestBody
+				stats := enrichStrictAPIRecord(&record, pool, row.meta.ID)
+				if record.RequestBody != original {
+					out, err := common.Marshal(record)
+					if err != nil {
+						return ConversationToolFillStats{UncheckedRecords: 1}
+					}
+					batch[i].data = out
+				}
+				return stats
+			}, state.live)
+			for _, stats := range results {
+				state.toolFill.add(stats)
 			}
 		}
 		for i := range batch {
@@ -2399,6 +2415,7 @@ func replayAPIHijackKind(ctx context.Context, path, kind string, state *shardWri
 				return err
 			}
 		}
+		clear(batch)
 		batch = batch[:0]
 		batchBytes = 0
 		return nil
@@ -2448,33 +2465,6 @@ func replayAPIHijackKind(ctx context.Context, path, kind string, state *shardWri
 // shrink the fill batch mid-job).
 func exportReplayBatchLimits() (records int, maxBytes int64) {
 	return globalExportGovernor.replayBudgetNow()
-}
-
-// applyCrossSessionToolFillToStrictRecordLine parses a spooled StrictAPIRecord
-// JSON line, injects any borrowable cross-session tool definitions into its
-// request_body, and re-marshals. Returns the input unchanged on a nil/empty
-// pool or any parse/marshal issue, so it is safe to call unconditionally in the
-// replay hot path.
-func applyCrossSessionToolFillToStrictRecordLine(line []byte, pool *sessionToolPool) []byte {
-	if pool.empty() || len(line) == 0 {
-		return line
-	}
-	var rec StrictAPIRecord
-	if err := common.Unmarshal(line, &rec); err != nil {
-		return line
-	}
-	var response map[string]interface{}
-	_ = common.Unmarshal([]byte(rec.ResponseBody), &response)
-	filled := applyCrossSessionToolFill(rec.Provider, rec.RequestBody, response, pool)
-	if filled == rec.RequestBody {
-		return line
-	}
-	rec.RequestBody = filled
-	out, err := common.Marshal(rec)
-	if err != nil {
-		return line
-	}
-	return out
 }
 
 type sessionExportSpool struct {
@@ -3096,7 +3086,7 @@ func writeSessionBuckets(ctx context.Context, query model.ConversationLogQuery, 
 		exportable  bool
 		item        *model.ConversationLog
 		requestBody string
-		tools       []SessionTool
+		tools       []apiToolDefinition
 	}
 	var eligible int64
 	err = forEachConversationExportLog(ctx, validQuery, func(logs []*model.ConversationLog) error {
@@ -3126,7 +3116,7 @@ func writeSessionBuckets(ctx context.Context, query model.ConversationLogQuery, 
 				requestBody: requestBody,
 			}
 			if harvestTools {
-				out.tools = extractSessionToolsFromRequestBody(item.Provider, requestBody)
+				out.tools = declaredAPITools(requestBody)
 			}
 			return out
 		}, live)
@@ -3136,7 +3126,7 @@ func writeSessionBuckets(ctx context.Context, query model.ConversationLogQuery, 
 				continue
 			}
 			item := pl.item
-			pool.addTools(pl.tools)
+			pool.addRecord(item, pl.tools)
 			record := sessionBucketRecord{
 				ID:                item.Id,
 				SessionID:         item.SessionId,

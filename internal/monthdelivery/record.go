@@ -7,10 +7,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
@@ -23,33 +23,21 @@ const (
 	MaxBytes   = 100 * 1024 * 1024
 )
 
-var (
-	Beijing    = time.FixedZone("UTC+8", 8*3600)
-	responseID = regexp.MustCompile(`^resp_[a-fA-F0-9]{40,64}$`)
-	claudeID   = regexp.MustCompile(`^msg_[A-Za-z0-9][A-Za-z0-9_-]*$`)
-	chatID     = regexp.MustCompile(`^chatcmpl-[A-Za-z0-9][A-Za-z0-9_-]*$`)
-	geminiID   = regexp.MustCompile(`^[A-Za-z0-9_-]+={0,2}$`)
-)
+var Beijing = time.FixedZone("UTC+8", 8*3600)
 
-// IDs are also single tar path components. Never sanitize, truncate or
-// generate one: metadata, the directory, and the upstream ID must agree.
-// The original supplier examples use resp_ on all four protocols.
-func validRequestID(proto, id string) bool {
-	if len(id) == 0 || len(id) > 255 {
+// Upstream IDs are opaque. Keep the original value as one safe tar directory
+// component; never rewrite it or infer a protocol from its shape.
+func validRequestID(id string) bool {
+	if len(id) == 0 || len(id) > 255 || id == "." || id == ".." ||
+		strings.TrimSpace(id) != id || strings.ContainsAny(id, "/\\:") {
 		return false
 	}
-	if strings.HasPrefix(id, "resp_") {
-		return responseID.MatchString(id)
+	for _, r := range id {
+		if !unicode.IsPrint(r) {
+			return false
+		}
 	}
-	switch proto {
-	case "ANTHROPIC":
-		return claudeID.MatchString(id)
-	case "OPENAI":
-		return chatID.MatchString(id)
-	case "VERTEX":
-		return !strings.HasPrefix(id, "msg_") && !strings.HasPrefix(id, "chatcmpl-") && geminiID.MatchString(id)
-	}
-	return false
+	return true
 }
 
 type Metadata struct {
@@ -183,12 +171,12 @@ type observed struct {
 	hasInput, hasUsage bool
 }
 
-func (o *observed) acceptID(raw common.RawMessage, proto string) bool {
+func (o *observed) acceptID(raw common.RawMessage) bool {
 	if len(raw) == 0 {
 		return true
 	}
 	var id string
-	if common.Unmarshal(raw, &id) != nil || !validRequestID(proto, id) || (o.id != "" && o.id != id) {
+	if common.Unmarshal(raw, &id) != nil || !validRequestID(id) || (o.id != "" && o.id != id) {
 		return false
 	}
 	o.id = id
@@ -221,19 +209,42 @@ func (o *observed) add(data []byte, stream bool) string {
 	if len(data) == 0 || data[0] != '{' || common.Unmarshal(data, &e) != nil {
 		return "response"
 	}
-	// Gemini's opaque native value must come from responseId, not from an
-	// arbitrary id, candidate, text fragment, tool call, or gateway header.
-	idKind := o.protocol
-	if o.protocol == "VERTEX" {
-		if !o.acceptID(e.GeminiID, o.protocol) || !o.acceptID(e.ResponseID, o.protocol) {
+	var nestedID common.RawMessage
+	if e.Response != nil {
+		nestedID = e.Response.ID
+	}
+	// The envelope of a stream event is not the generated response. Only
+	// compare IDs with the same meaning, never an event ID and a message ID.
+	switch o.protocol {
+	case "OPENAI_RESPONSES":
+		if !o.acceptID(nestedID) || !o.acceptID(e.ResponseID) {
 			return "request_id"
 		}
-		idKind = "OPENAI_RESPONSES" // legacy resp_ in the supplier's sample
-	} else if stream && !o.acceptID(e.ResponseID, o.protocol) {
-		return "request_id"
-	}
-	if !o.acceptID(e.ID, idKind) || (e.Response != nil && !o.acceptID(e.Response.ID, idKind)) {
-		return "request_id"
+		if !stream && e.Response == nil && !o.acceptID(e.ID) {
+			return "request_id"
+		}
+	case "ANTHROPIC":
+		// For streams the authoritative message_start.message.id is read below.
+		if !stream && !o.acceptID(e.ID) {
+			return "request_id"
+		}
+	case "OPENAI":
+		// Chat chunks repeat the completion ID at the top level.
+		if !o.acceptID(e.ID) {
+			return "request_id"
+		}
+	case "VERTEX":
+		if !o.acceptID(e.GeminiID) || !o.acceptID(e.ResponseID) {
+			return "request_id"
+		}
+		if o.id == "" && !stream {
+			// Legacy supplier samples stored a resp_ ID outside the native fields.
+			for _, raw := range []common.RawMessage{e.ID, nestedID} {
+				if len(raw) != 0 && (!o.acceptID(raw) || !strings.HasPrefix(o.id, "resp_")) {
+					return "request_id"
+				}
+			}
+		}
 	}
 	if o.protocol == "VERTEX" && e.GeminiUsage != nil {
 		return o.counters(e.GeminiUsage.Prompt, e.GeminiUsage.Candidates)
@@ -245,7 +256,7 @@ func (o *observed) add(data []byte, stream bool) string {
 			if common.Unmarshal(e.Message, &message) != nil {
 				return "response"
 			}
-			if !o.acceptID(message.ID, o.protocol) {
+			if !o.acceptID(message.ID) {
 				return "request_id"
 			}
 			if message.Usage != nil {

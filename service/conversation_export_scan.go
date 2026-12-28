@@ -15,6 +15,7 @@ import (
 
 var conversationExportLogSelectColumns = []string{
 	"id",
+	"user_id", // disambiguate client-supplied session IDs in the in-memory tool pool
 	"session_id",
 	"session_id_confidence",
 	"provider",
@@ -362,14 +363,7 @@ func (p *conversationExportPreparedLog) EffectiveRequestBody() string {
 	if p.effectiveBuilt {
 		return p.effectiveRequestBody
 	}
-	p.effectiveRequestBody = completeConversationRequestBodyParsed(
-		p.log.Provider,
-		strings.TrimSpace(p.log.RequestBody),
-		p.parsed.Request,
-		p.parsed.Response,
-		p.log.ClientRequestBody,
-		p.log.UpstreamRequestBody,
-	)
+	p.effectiveRequestBody = effectiveConversationRequestBody(p.log)
 	// The strict six-field API export has no URL. Preserve the route model
 	// in the export copy only, without re-encoding unrelated JSON numbers.
 	if name := geminiRouteModel(p.log); name != "" && p.parsed.Request != nil && strings.TrimSpace(asString(p.parsed.Request["model"])) == "" {

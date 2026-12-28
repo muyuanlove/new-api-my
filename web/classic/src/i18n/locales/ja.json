@@ -1,5 +1,16 @@
 {
   "translation": {
+    "Tool definition coverage": "ツール定義の補完状況",
+    "Checked records: {{value}}": "確認済みのレコード：{{value}}",
+    "Unchecked records: {{value}}": "未確認のレコード：{{value}}",
+    "Definitions filled": "補完できた定義",
+    "Same session: {{value}}": "同じセッション：{{value}}",
+    "Other sessions: {{value}}": "他のセッション：{{value}}",
+    "No missing definitions": "不足している定義はありません",
+    "{{tools}} unresolved in {{records}} records": "{{records}} 件のレコードで {{tools}} 件の定義が未解決",
+    "Ambiguous: {{value}}": "候補が曖昧：{{value}}",
+    "Incompatible: {{value}}": "互換性なし：{{value}}",
+    "Each missing tool name is counted once per checked record. Unresolved records are retained.": "確認済みの各レコードで、同じ未定義ツール名は 1 回だけ数えます。補完できなかったレコードも保持します。",
     "SFTP connection": "SFTP 接続",
     "Server address": "サーバーアドレス",
     "Port": "ポート",

@@ -71,16 +71,16 @@ volumes:
 按本账号专用的上传说明使用对方指定的 `/upload` 与 00:45 截止时间；通用轨迹文件中的自建下载服务器、`/maasData/archive` 和 02:00 拉取是另一种传输部署方案，本模块不会开启 SSH/FTP 监听或切换接收方。
 
 - 只允许获准渠道。实时记录优先用 New API 的上游型号，再用日志型号和请求中的 `model`；原生模型路径导入优先用 URL 标明的型号。保留请求别名和响应版本原文，不因名称不同而拒收，不改写为其他型号。完全缺少型号时记为 `model`。打包的 `platform` 描述渠道或兼容接口，使用 `aws`、`anthropic_on_aws`、`anthropic`、`azure`、`openai`、`vertex` 或 `ai_studio`。
-- 按最终转发协议读取真实上游 ID。2026-12-18 补充确认：允许下列原生 ID，**不要统一改成 `resp_`**。保留兼容附件旧样例中的 `resp_` + 40–64 位十六进制。目录名、`metadata.requestId` 与实际响应 ID 必须逐字相同。
+- 按实际转发协议选择响应 ID 字段，不限定原生 ID 的前缀、固定长度或十六进制格式。目录名、`metadata.requestId` 与实际响应 ID 必须逐字相同。
 
 | 协议 | 原生 ID 来源 | 真实用量 |
 | --- | --- | --- |
-| `OPENAI_RESPONSES` | `id`、`response.id` 或流式 `response_id` 中的 `resp_...` | `usage.input_tokens` / `output_tokens` |
-| `OPENAI`（Chat Completions） | `id` 中的 `chatcmpl-...` | `usage.prompt_tokens` / `completion_tokens`，流式须有用量事件 |
-| `ANTHROPIC`（Claude Messages） | 同步 `id` 或流式 `message_start.message.id` 中的 `msg_...` | 同步读取 `usage`；流式从起始消息读取输入、从后续 `message_delta` 等读取累计输出，不重复相加，不用起始输出数冒充最终值 |
+| `OPENAI_RESPONSES` | 同步 `id`；流式 `response.id` 或 `response_id`（不取事件自身的 `id`） | `usage.input_tokens` / `output_tokens` |
+| `OPENAI`（Chat Completions） | `id` | `usage.prompt_tokens` / `completion_tokens`，流式须有用量事件 |
+| `ANTHROPIC`（Claude Messages） | 同步 `id` 或流式 `message_start.message.id` | 同步读取 `usage`；流式从起始消息读取输入、从后续 `message_delta` 等读取累计输出，不重复相加，不用起始输出数冒充最终值 |
 | `VERTEX`（含 Gemini 原生） | `responseId` 或 `response_id` 的原始安全标识 | `usageMetadata.promptTokenCount` / `candidatesTokenCount`；不从总量反推，也不另加思考用量 |
 
-- ID 只接受单层安全目录名，不截断、不转码、不从正文、工具 ID 或内部网关号生成。按原值的摘要全局去重。真实用量必须为非负整数，保留明确的 0；同一响应出现冲突 ID、缺失状态码、用量、原始事件或采集截断时不交付。交付规则不更改业务计费或 S3 质量筛选。
+- ID 必须是非空的单层安全目录名（最多 255 字节），不截断、不转码、不从正文、工具 ID 或内部网关号生成。按原值的摘要全局去重。真实用量必须为非负整数，保留明确的 0；同一响应出现冲突 ID、缺失状态码、用量、原始事件或采集截断时不交付。交付规则不更改业务计费或 S3 质量筛选。
 - 原始会话 ID 优先；没有明确会话字段时读取 `request.client_metadata.session_id`，仍无值则按脚本使用空字符串。时间取真实完成时间，缺失时用开始时间；导入原始文件另支持接收时间。统一北京时间（UTC+8）。
 - 路径 `/upload/yyyy-MM-dd/batch_00001.tar.gz`，数字编号由日志库分配，不保证每天从 1 重新开始。按北京时间（UTC+8）分日，同一数据日的不同型号、渠道可在同一授权范围内合包。**00:00 自动清尾**，无需有新请求唤醒；昨日尾包再小也发送，无记录不发空包。00:00–00:44:59 优先清前一天记录，再处理更早的补交；不中断已开始上传的文件，不跳过待核实的发布。00:15 前清完是运行目标，并非另一个触发器或时限保证；接收方截止时间为次日 **00:45**。达到 00:45 后仍未发布的旧包按最新日期重新打包。补交只替换 `requestTime` 日期，保留真实北京时间时分秒；真实数据日期写入包外同名 `.tar.gz.note.txt` 说明。文档未指定随附说明的文件名，试交时应核实接收端约定。时限仍受机器时钟、连通性、积压量和运维模式影响。
 - **自动模式只按体积和数据日期封包**，没有固定条数或等待分钟数。每条完整请求写完后刷新 gzip，实际已写出压缩字节达到 **92 MiB** 时封包，故可能略大于目标；未满的当日包继续增量追加，不重复压缩已有前缀。试交和离线预览仍即时打包，最多 300 条。
@@ -111,7 +111,7 @@ python3 supplier_tool.py verify --dir /private/review-001 --date 2026-12-17
 
 预览按相同的截止时间优先级取一个未预留的数据日，最多 300 条，固定示例名 `batch_00001.tar.gz`，不是正式分配的批次。**不要把预览手工再传一遍**。正式试交在重新读取队列时生成，若数据或业务日发生变化，内容可能不同。
 
-注意：2026-12-17 附件原版 `check` / `build` 的源文件解析只认 `resp_`，会误拒绝新增原生 ID。使用本模块的 `import` 和 `preview`，再用原版 `verify` 复核成品。通过验包只说明结构合规，仍需接收方试交验收。
+注意：2026-12-17 附件原版 `check` / `build` 的源文件解析只认 `resp_` 加 40–64 位十六进制字符，会误拒绝新增原生 ID。使用本模块的 `import` 和 `preview`，再用原版 `verify` 复核成品。通过验包只说明结构合规，仍需接收方试交验收。
 
 历史数据仅按运维人员明确指定的私有原始 `.jsonl` / `.jsonl.gz` 导入，不扫描旧会话库，也不能从重建后的最终回答还原 SSE。每行遵循随附工具的输入格式：`request` 对象、`response` 对象或原始 SSE/JSON 字符串、`path`、整数 `status_code`、`completed_at` / `started_at` / `received_at` 至少一个，`session_id` 可选。时间按 ISO 8601，缺少时区视为 UTC。只接受配置中获准的渠道，不要求配置型号。渠道 ID 必须对应文件的实际渠道。文件为绝对路径、普通文件、权限 `0400` 或 `0600`；每行上限 256 MiB。按小文件导入，每次命令最多 15 分钟；同一命令中任一条不合格、重复或文件损坏，整次事务回滚。历史导入只写独立队列，不增加会话采集量。
 

@@ -1,5 +1,16 @@
 {
   "translation": {
+    "Tool definition coverage": "Couverture des définitions d’outils",
+    "Checked records: {{value}}": "Enregistrements vérifiés : {{value}}",
+    "Unchecked records: {{value}}": "Enregistrements non vérifiés : {{value}}",
+    "Definitions filled": "Définitions complétées",
+    "Same session: {{value}}": "Même session : {{value}}",
+    "Other sessions: {{value}}": "Autres sessions : {{value}}",
+    "No missing definitions": "Aucune définition manquante",
+    "{{tools}} unresolved in {{records}} records": "{{tools}} définitions non résolues dans {{records}} enregistrements",
+    "Ambiguous: {{value}}": "Cas ambigus : {{value}}",
+    "Incompatible: {{value}}": "Cas incompatibles : {{value}}",
+    "Each missing tool name is counted once per checked record. Unresolved records are retained.": "Chaque nom d’outil manquant est compté une fois par enregistrement vérifié. Les enregistrements incomplets sont conservés.",
     "SFTP connection": "Connexion SFTP",
     "Server address": "Adresse du serveur",
     "Port": "Port",

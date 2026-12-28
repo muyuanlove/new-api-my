@@ -5,6 +5,16 @@ This program is free software: you can redistribute it and/or modify
 it under the terms of the GNU Affero General Public License as
 published by the Free Software Foundation, either version 3 of the
 License, or (at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+For commercial licensing, please contact support@quantumnous.com
 */
 
 import React, { useEffect, useRef, useState } from 'react';
@@ -30,6 +40,8 @@ import {
   IconStop,
 } from '@douyinfe/semi-icons';
 import { useTranslation } from 'react-i18next';
+import { toIntlLocale } from '@/i18n/languages';
+import { formatNumber } from '@/lib/format';
 import { API, showError, showSuccess, timestamp2string } from '../../helpers';
 
 const { Text, Title } = Typography;
@@ -122,15 +134,11 @@ function runtimeHintText(runtime, t) {
     at_host_cap: t(
       '已达到为本机预留核心后的上限；若仍偏闲，瓶颈多半在磁盘或数据库',
     ),
-    io_or_db_bound: t(
-      '任务在跑但 CPU 池空闲，当前更像磁盘/数据库瓶颈',
-    ),
+    io_or_db_bound: t('任务在跑但 CPU 池空闲，当前更像磁盘/数据库瓶颈'),
     compression_workers_low: t(
       '压缩 worker 配置偏低，大核数机器建议调到接近 CPU 核数',
     ),
-    prepare_workers_low: t(
-      '解析并行度低于可用核心的一半，CPU 可能吃不满',
-    ),
+    prepare_workers_low: t('解析并行度低于可用核心的一半，CPU 可能吃不满'),
     scan_batch_bytes_low: t(
       '扫描批内存预算偏小，大内存机器可在采集配置将上限提高到 1–4 GiB',
     ),
@@ -171,7 +179,10 @@ function ExportRuntimeDashboard({ runtime, loading, onRefresh, t }) {
   const prepare = Number(runtime?.prepare_workers || 0);
   const compress = Number(runtime?.compression_workers || 0);
   const coreShare = Math.round(
-    Math.min(100, Math.max(0, Number(runtime?.configured_core_share || 0) * 100)),
+    Math.min(
+      100,
+      Math.max(0, Number(runtime?.configured_core_share || 0) * 100),
+    ),
   );
   const hint = runtimeHintText(runtime, t);
   const active = Number(runtime?.active_jobs || 0) > 0;
@@ -212,10 +223,8 @@ function ExportRuntimeDashboard({ runtime, loading, onRefresh, t }) {
             </Tag>
             {active ? (
               <Tag color='blue'>
-                {t('进行中')} · {(runtime?.active_job_phase || '-').replace(
-                  /_/g,
-                  ' ',
-                )}
+                {t('进行中')} ·{' '}
+                {(runtime?.active_job_phase || '-').replace(/_/g, ' ')}
               </Tag>
             ) : (
               <Tag color='grey'>{t('空闲')}</Tag>
@@ -528,8 +537,94 @@ function qualityGroupTitle(group) {
   return '';
 }
 
+function ToolFillReport({ stats }) {
+  const { t, i18n } = useTranslation();
+  const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language);
+  const number = (n) => formatNumber(n || 0, locale);
+  const hasGaps = stats.missing_before > 0;
+  const unchecked = stats.unchecked_records > 0;
+
+  return (
+    <section
+      aria-label={t('Tool definition coverage')}
+      className='flex flex-col gap-3 rounded-lg border border-[var(--semi-color-border)] bg-[var(--semi-color-bg-1)] p-4'
+    >
+      <div className='flex flex-wrap items-center justify-between gap-2'>
+        <Title heading={6} style={{ margin: 0 }}>
+          {t('Tool definition coverage')}
+        </Title>
+        <Space wrap>
+          <Tag color='blue'>
+            {t('Checked records: {{value}}', {
+              value: number(stats.checked_records),
+            })}
+          </Tag>
+          {unchecked && (
+            <Tag color='orange'>
+              {t('Unchecked records: {{value}}', {
+                value: number(stats.unchecked_records),
+              })}
+            </Tag>
+          )}
+        </Space>
+      </div>
+      {hasGaps && (
+        <Space wrap>
+          <Text strong>
+            {t('Definitions filled')}: {number(stats.filled)} /{' '}
+            {number(stats.missing_before)} · {formatRate(stats.fill_rate)}
+          </Text>
+          <Tag color='blue'>
+            {t('Same session: {{value}}', {
+              value: number(stats.same_session),
+            })}
+          </Tag>
+          <Tag color='blue'>
+            {t('Other sessions: {{value}}', {
+              value: number(stats.cross_session),
+            })}
+          </Tag>
+        </Space>
+      )}
+      {!hasGaps && stats.checked_records > 0 && (
+        <Text type='success'>{t('No missing definitions')}</Text>
+      )}
+      {stats.remaining > 0 && (
+        <Space wrap>
+          <Text type='warning'>
+            {t('{{tools}} unresolved in {{records}} records', {
+              tools: number(stats.remaining),
+              records: number(stats.remaining_records),
+            })}
+          </Text>
+          {stats.ambiguous > 0 && (
+            <Tag color='orange'>
+              {t('Ambiguous: {{value}}', { value: number(stats.ambiguous) })}
+            </Tag>
+          )}
+          {stats.incompatible > 0 && (
+            <Tag color='orange'>
+              {t('Incompatible: {{value}}', {
+                value: number(stats.incompatible),
+              })}
+            </Tag>
+          )}
+        </Space>
+      )}
+      <Text type='tertiary' size='small'>
+        {t(
+          'Each missing tool name is counted once per checked record. Unresolved records are retained.',
+        )}
+      </Text>
+    </section>
+  );
+}
+
 function QualityReportPanel({ job, t }) {
   const report = parseQualityReport(job);
+  if (report?.scope === 'api_tool_fill' && report.tool_fill) {
+    return <ToolFillReport stats={report.tool_fill} />;
+  }
   if (!report) {
     const emptyText =
       job?.mode === 'session_jsonl'
@@ -732,7 +827,8 @@ const ExportJobs = ({
     );
     // Keep sampling host metrics even when idle (slower), so operators can
     // size workers before kicking off a large export.
-    const intervalMs = hasActive || Number(runtime?.active_jobs || 0) > 0 ? 3000 : 10000;
+    const intervalMs =
+      hasActive || Number(runtime?.active_jobs || 0) > 0 ? 3000 : 10000;
     const timer = setInterval(() => {
       if (hasActive) {
         loadJobs(page, pageSize);
@@ -1000,9 +1096,11 @@ const ExportJobs = ({
               title={t('确认取消该任务？')}
               onConfirm={() => onCancel(record.job_id)}
             >
-              <Button size='small' type='warning' icon={<IconStop />}>
-                {t('取消')}
-              </Button>
+              <span className='inline-flex'>
+                <Button size='small' type='warning' icon={<IconStop />}>
+                  {t('取消')}
+                </Button>
+              </span>
             </Popconfirm>
           )}
           {record.status !== 'running' && (
@@ -1010,9 +1108,11 @@ const ExportJobs = ({
               title={t('删除任务及其磁盘产物？')}
               onConfirm={() => onDelete(record.job_id)}
             >
-              <Button size='small' type='danger' icon={<IconDelete />}>
-                {t('删除')}
-              </Button>
+              <span className='inline-flex'>
+                <Button size='small' type='danger' icon={<IconDelete />}>
+                  {t('删除')}
+                </Button>
+              </span>
             </Popconfirm>
           )}
         </Space>

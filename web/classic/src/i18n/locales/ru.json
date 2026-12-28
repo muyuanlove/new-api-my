@@ -1,5 +1,16 @@
 {
   "translation": {
+    "Tool definition coverage": "Заполнение определений инструментов",
+    "Checked records: {{value}}": "Проверено записей: {{value}}",
+    "Unchecked records: {{value}}": "Не проверено записей: {{value}}",
+    "Definitions filled": "Заполнено определений",
+    "Same session: {{value}}": "В текущем сеансе: {{value}}",
+    "Other sessions: {{value}}": "В других сеансах: {{value}}",
+    "No missing definitions": "Нет пропущенных определений",
+    "{{tools}} unresolved in {{records}} records": "Осталось {{tools}} пропусков в {{records}} записях",
+    "Ambiguous: {{value}}": "Неоднозначные: {{value}}",
+    "Incompatible: {{value}}": "Несовместимые: {{value}}",
+    "Each missing tool name is counted once per checked record. Unresolved records are retained.": "Каждое имя инструмента без определения учитывается один раз на проверенную запись. Записи с пропусками сохраняются.",
     "SFTP connection": "Подключение SFTP",
     "Server address": "Адрес сервера",
     "Port": "Порт",

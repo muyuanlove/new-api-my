@@ -18,6 +18,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting/conversation_log_setting"
 
 	"github.com/glebarez/sqlite"
@@ -442,6 +443,261 @@ func TestAPIHijackExportBorrowsCrossSessionToolDefinition(t *testing.T) {
 	data := string(readGzipBytes(t, filepath.Join(outputDir, manifest.Shards[0].File)))
 	require.Contains(t, data, "Looks up a target profile",
 		"session A's exported record must borrow session B's tool definition via the batched replay fill")
+}
+
+// Check the recipient, not a string match against the entire gzip: the donor
+// already contains the marker even if the recipient was never enriched.
+func TestAPIHijackToolFillRecipientWire(t *testing.T) {
+	setupConversationExportJobTestDB(t)
+	setCrossSessionToolFill(t, true)
+	const now = int64(1710000000)
+	const schema = `{"type":"object","properties":{"key":{"type":"string"},"cap":{"type":"integer","maximum":9007199254740993}},"required":["key"]}`
+	const native = `{"type":"function","name":"lookup_fixture","description":"real schema","strict":false,"parameters":` + schema + `}`
+	const history = `[{"type":"message","role":"user","content":"tick"},{"type":"reasoning","encrypted_content":"opaque","meta":9007199254740993}]`
+	const response = `{"output":[{"type":"function_call","name":"lookup_fixture","call_id":"c","arguments":"{\"key\":\"abc\"}"}]}`
+	for i, req := range []string{
+		`{"model":"gpt-5","input":` + history + `}`,
+		`{"model":"gpt-5","input":"donor","tools":[` + native + `]}`,
+		`{"model":"gpt-5","input":"old","tools":[{"type":"function","function":{"name":"lookup_fixture","description":"real schema","strict":false,"parameters":` + schema + `}}]}`,
+	} {
+		resp := response
+		if i > 0 {
+			resp = `{"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}]}`
+		}
+		require.NoError(t, model.CreateConversationLog(&model.ConversationLog{
+			CreatedAt: now + int64(i), SessionId: fmt.Sprintf("wire-%d", i), Provider: "openai",
+			RelayFormat: "openai_responses", RequestPath: "/v1/responses", RequestBody: req, ResponseBody: resp,
+			RequestTime: now + int64(i), ResponseTime: now + int64(i) + 1, ValidationStatus: ConversationValidationValid,
+		}))
+	}
+	out := t.TempDir()
+	job := &model.ConversationExportJob{
+		CreatedAt: now, UpdatedAt: now, JobId: "job-wire-recipient", Mode: conversation_log_setting.ExportModeAPIHijackJSONL,
+		FilterJSON: "{}", ShardTargetBytes: 1 << 20, ShardMaxBytes: 1 << 20, Status: model.ConversationExportJobStatusRunning,
+		OutputDirectory: out, Trigger: "manual",
+	}
+	require.NoError(t, model.CreateConversationExportJob(job))
+	require.NoError(t, executeExportJob(context.Background(), job))
+	data, err := os.ReadFile(filepath.Join(out, "manifest.json"))
+	require.NoError(t, err)
+	var manifest TopManifest
+	require.NoError(t, common.Unmarshal(data, &manifest))
+	require.Len(t, manifest.Shards, 1)
+	rows := map[string]StrictAPIRecord{}
+	body := string(readGzipBytes(t, filepath.Join(out, manifest.Shards[0].File)))
+	for line := range strings.SplitSeq(strings.TrimSpace(body), "\n") {
+		var rec StrictAPIRecord
+		require.NoError(t, common.Unmarshal([]byte(line), &rec))
+		rows[rec.SessionID] = rec
+	}
+	require.Len(t, rows, 3)
+	wantStats := &ConversationToolFillStats{CheckedRecords: 3, GapRecords: 1, MissingBefore: 1, CrossSession: 1, Filled: 1, FillRate: 1}
+	require.Equal(t, wantStats, manifest.Summary.ToolFill)
+	persisted, err := model.GetConversationExportJobByJobID(job.JobId)
+	require.NoError(t, err)
+	var report ConversationExportQualityReport
+	require.NoError(t, common.UnmarshalJsonStr(persisted.QualityReportJSON, &report))
+	require.Equal(t, wantStats, report.ToolFill)
+	for _, id := range []string{"wire-1", "wire-0", "wire-2"} {
+		t.Run(id, func(t *testing.T) {
+			rec := rows[id]
+			var req dto.OpenAIResponsesRequest
+			require.NoError(t, common.UnmarshalJsonStr(rec.RequestBody, &req))
+			tools := req.GetToolsMap()
+			require.Len(t, tools, 1)
+			require.Equal(t, "lookup_fixture", tools[0]["name"])
+			require.Equal(t, "real schema", tools[0]["description"])
+			require.Equal(t, false, tools[0]["strict"])
+			require.NotContains(t, tools[0], "function")
+			require.Contains(t, rec.RequestBody, `"maximum":9007199254740993`)
+			chat, err := ResponsesRequestToChatCompletionsRequest(&req)
+			require.NoError(t, err)
+			require.Len(t, chat.Tools, 1)
+			require.Equal(t, "lookup_fixture", chat.Tools[0].Function.Name)
+			if id == "wire-0" {
+				require.Contains(t, rec.RequestBody, history)
+				require.Equal(t, response, rec.ResponseBody)
+			}
+		})
+	}
+}
+
+func TestAPIHijackToolFillMixedAndScoped(t *testing.T) {
+	setupConversationExportJobTestDB(t)
+	setCrossSessionToolFill(t, true)
+	const now = int64(1710000000)
+	const req = `{"model":"gpt-5","input":[{"type":"function_call","call_id":"c","name":"pick_fixture","arguments":"{}"},{"type":"function_call","call_id":"c2","name":"pick_fixture","arguments":"{}"},{"type":"function_call","call_id":"c3","name":"missing_fixture","arguments":"{}"}]}`
+	const resp = `{"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}]}`
+	for i, body := range []string{
+		req,
+		`{"model":"gpt-5","input":"a","tools":[{"type":"function","name":"pick_fixture","description":"wrong owner","parameters":{"type":"object"}}]}`,
+		`{"model":"gpt-5","input":"b","tools":[{"type":"function","name":"pick_fixture","description":"same owner","parameters":{"type":"object"}}]}`,
+	} {
+		user := 71
+		if i == 1 {
+			user = 82
+		}
+		require.NoError(t, model.CreateConversationLog(&model.ConversationLog{
+			CreatedAt: now + int64(i), SessionId: "shared-id", UserId: user, Provider: "openai",
+			RelayFormat: "openai_responses", RequestPath: "/v1/responses", RequestBody: body, ResponseBody: resp,
+			RequestTime: now + int64(i), ResponseTime: now + int64(i) + 1, ValidationStatus: ConversationValidationValid,
+		}))
+	}
+	var out strings.Builder
+	ids, summary, err := ExportConversationLogsJSONL(context.Background(), &out, model.ConversationLogQuery{}, conversation_log_setting.ExportModeAPIHijackJSONL)
+	require.NoError(t, err)
+	require.Len(t, ids, 3)
+	require.Equal(t, &ConversationToolFillStats{CheckedRecords: 3, GapRecords: 1, RemainingRecords: 1, MissingBefore: 2, Filled: 1, SameSession: 1, Remaining: 1, FillRate: 0.5}, summary.ToolFill)
+	first, _, ok := strings.Cut(out.String(), "\n")
+	require.True(t, ok)
+	var row StrictAPIRecord
+	require.NoError(t, common.UnmarshalJsonStr(first, &row))
+	require.Contains(t, row.RequestBody, "same owner")
+	require.NotContains(t, row.RequestBody, "wrong owner")
+	require.Equal(t, "shared-id", row.SessionID)
+	require.Equal(t, resp, row.ResponseBody)
+	var raw map[string]any
+	require.NoError(t, common.UnmarshalJsonStr(first, &raw))
+	require.Len(t, raw, 6, "user information and counters must not leak into customer records")
+
+	setCrossSessionToolFill(t, false)
+	out.Reset()
+	_, summary, err = ExportConversationLogsJSONL(context.Background(), &out, model.ConversationLogQuery{}, conversation_log_setting.ExportModeAPIHijackJSONL)
+	require.NoError(t, err)
+	require.Nil(t, summary.ToolFill)
+	first, _, ok = strings.Cut(out.String(), "\n")
+	require.True(t, ok)
+	require.NoError(t, common.UnmarshalJsonStr(first, &row))
+	require.Equal(t, req, row.RequestBody)
+}
+
+func TestToolFillPriorityAndConflicts(t *testing.T) {
+	const use = `{"model":"gpt-5","input":[{"type":"function_call","call_id":"c","name":"pick_fixture","arguments":"{\"n\":12}"}]}`
+	const a = `{"tools":[{"type":"function","name":"pick_fixture","description":"near","parameters":{"type":"object","properties":{"n":{"type":"integer"}},"required":["n"]}}]}`
+	const b = `{"tools":[{"type":"function","name":"pick_fixture","description":"other","parameters":{"type":"object","properties":{"n":{"type":"number"}},"required":["n"]}}]}`
+	const wrong = `{"tools":[{"name":"pick_fixture","description":"wrong","input_schema":{"type":"object","properties":{"n":{"type":"string"}}}}]}`
+	const alias = `{"tools":[{"name":"pick-fixture","description":"alias","input_schema":{"type":"object"}}]}`
+	const missing = `{"tools":[]}`
+	for _, tc := range []struct {
+		label, first, second, source, match string
+		want                                ConversationToolFillStats
+	}{
+		{"same session first", a, b, "here", "near", ConversationToolFillStats{SameSession: 1, Filled: 1}},
+		{"arguments select compatible", a, wrong, "elsewhere", "near", ConversationToolFillStats{CrossSession: 1, Filled: 1}},
+		{"incompatible local cannot override", wrong, b, "here", "other", ConversationToolFillStats{CrossSession: 1, Filled: 1}},
+		{"ambiguous definitions", a, b, "elsewhere", "", ConversationToolFillStats{Ambiguous: 1, Remaining: 1, RemainingRecords: 1}},
+		{"no matching schema", wrong, missing, "other", "", ConversationToolFillStats{Incompatible: 1, Remaining: 1, RemainingRecords: 1}},
+		{"no possible source", missing, alias, "here", "", ConversationToolFillStats{Remaining: 1, RemainingRecords: 1}},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			for _, reverse := range []bool{false, true} {
+				p := newSessionToolPool()
+				if reverse {
+					p.addTools("second", declaredAPITools(tc.second))
+				}
+				p.addTools(tc.source, declaredAPITools(tc.first))
+				if !reverse {
+					p.addTools("second", declaredAPITools(tc.second))
+				}
+				got, stats := enrichAPITools("openai", "here", use, nil, p)
+				want := tc.want
+				want.GapRecords, want.CheckedRecords, want.MissingBefore = 1, 1, 1
+				require.Equal(t, want, stats)
+				if tc.match == "" {
+					require.Equal(t, use, got)
+					continue
+				}
+				require.Contains(t, got, `"description":"`+tc.match+`"`)
+				again, check := enrichAPITools("openai", "here", got, nil, p)
+				require.Equal(t, got, again)
+				require.Zero(t, check.MissingBefore)
+			}
+		})
+	}
+}
+
+func TestToolFillProtocolRecovery(t *testing.T) {
+	const def = `{"tools":[{"type":"function","function":{"name":"find_fixture","description":"verified","parameters":{"type":"object","properties":{"x":{"type":"string"}},"required":["x"]}}}]}`
+	const custom = `{"tools":[{"type":"custom","name":"find_fixture","description":"free text","format":{"type":"grammar","syntax":"lark","definition":"start: WORD"}}]}`
+	pool := newSessionToolPool()
+	pool.addRequestBody("openai", def)
+	pool.addRequestBody("openai", custom)
+	for _, tc := range []struct{ label, provider, req, resp, tools string }{
+		{"Chat preserves local description", "openai", `{"messages":[],"tools":[{"type":"function","function":{"name":"find_fixture","description":"local","strict":false}}]}`, `{"choices":[{"message":{"tool_calls":[{"function":{"name":"find_fixture","arguments":"{\"x\":\"a\"}"}}]}}]}`, `[{"type":"function","function":{"name":"find_fixture","description":"local","strict":false,"parameters":{"type":"object","properties":{"x":{"type":"string"}},"required":["x"]}}}]`},
+		{"Claude input schema", "anthropic", `{"messages":[],"tools":[{"name":"find_fixture","input_schema":{},"cache_control":{"type":"ephemeral"}}]}`, `{"content":[{"type":"tool_use","id":"z","name":"find_fixture","input":{"x":"b"}}]}`, `[{"name":"find_fixture","description":"verified","cache_control":{"type":"ephemeral"},"input_schema":{"type":"object","properties":{"x":{"type":"string"}},"required":["x"]}}]`},
+		{"Gemini native", "google", `{"contents":[{"role":"model","parts":[{"functionCall":{"name":"find_fixture","args":{"x":"a"}}}]}]}`, `{}`, `[{"functionDeclarations":[{"name":"find_fixture","description":"verified","parameters":{"type":"object","properties":{"x":{"type":"string"}},"required":["x"]}}]}]`},
+		{"Responses free-form tool", "openai", `{"input":"hi"}`, `{"output":[{"type":"custom_tool_call","name":"find_fixture","input":"hello"}]}`, `[{"type":"custom","name":"find_fixture","description":"free text","format":{"type":"grammar","syntax":"lark","definition":"start: WORD"}}]`},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			rec := StrictAPIRecord{SessionID: "z", Provider: tc.provider, RequestBody: tc.req, ResponseBody: tc.resp}
+			stats := enrichStrictAPIRecord(&rec, pool, 0)
+			require.EqualValues(t, 1, stats.CrossSession)
+			require.Equal(t, tc.resp, rec.ResponseBody)
+			var body struct {
+				Tools common.RawMessage `json:"tools"`
+			}
+			require.NoError(t, common.UnmarshalJsonStr(rec.RequestBody, &body))
+			require.JSONEq(t, tc.tools, string(body.Tools))
+		})
+	}
+}
+
+func TestToolFillNoGuessingOrDropping(t *testing.T) {
+	const call = `{"input":[{"type":"function_call","name":"mcp__test__fixture","arguments":"{}"}]}`
+	require.Equal(t, call, completeConversationRequestBody("openai", call, "{}"))
+	const template = `{"input":[{"type":"function_call","name":"mcp__test__fixture","arguments":"{}"}],"tools":[{"type":"function","name":"mcp__test__fixture","description":"Runtime-provided MCP tool.","parameters":{"type":"object","properties":{},"additionalProperties":true}}]}`
+	p := newSessionToolPool()
+	p.addRequestBody("openai", template)
+	original, stats := enrichAPITools("openai", "target", call, nil, p)
+	require.Equal(t, call, original)
+	require.EqualValues(t, 1, stats.Remaining)
+	p.addRequestBody("openai", `{"tools":[{"name":"mcp__test__fixture","description":"real","input_schema":{"type":"object"}}]}`)
+	got, stats := enrichAPITools("openai", "target", template, nil, p)
+	require.EqualValues(t, 1, stats.Filled)
+	require.Contains(t, got, `"description":"real"`)
+	const unsafe = `{"input":"hi","tools":[{"name":"a","name":"b"}]}`
+	got, stats = enrichAPITools("openai", "target", unsafe, nil, p)
+	require.Equal(t, unsafe, got)
+	require.EqualValues(t, 1, stats.UncheckedRecords)
+	clean, stats := enrichAPITools("openai", "target", call, nil, newSessionToolPool())
+	require.Equal(t, call, clean, "an independent batch cannot borrow from a previous one")
+	require.EqualValues(t, 1, stats.Remaining)
+}
+
+// Production capture includes the two raw exchange slots. If neither source
+// declares even a familiar name, the API copy must not invent a definition.
+func TestToolFillOnlyUsesExchangeEvidence(t *testing.T) {
+	const bare = `{"model":"gpt-5","input":[{"type":"function_call","name":"Read","arguments":"{\"file_path\":\"abc\"}"}]}`
+	for _, source := range []string{"", bare} {
+		got := completeConversationRequestBody("openai", bare, "{}", source, source)
+		require.Equal(t, bare, got)
+	}
+	const conflict = `{"input":"hi","tools":[{"type":"function","name":"read_one","description":"wrong","parameters":{"type":"object"},"function":{"name":"read_another","description":"conflict","parameters":{"type":"object"}}}]}`
+	require.Empty(t, declaredAPITools(conflict), "conflicting declarations must not enter the pool")
+	require.Equal(t, conflict, completeConversationRequestBody("openai", conflict, "{}", "", ""))
+}
+
+func TestToolFillMatchesExactNumericArguments(t *testing.T) {
+	const trueDef = `{"tools":[{"name":"ledger","description":"exact","input_schema":{"type":"object","properties":{"key":{"const":9007199254740993}},"required":["key"]}}]}`
+	wrong := strings.NewReplacer("exact", "rounded", "9007199254740993", "9007199254740992").Replace(trueDef)
+	p := newSessionToolPool()
+	p.addRequestBody("anthropic", trueDef)
+	p.addRequestBody("anthropic", wrong)
+	const toolUse = `{"type":"tool_use","id":"c","name":"ledger","input":{"key":9007199254740993}}`
+	for _, fromResponse := range []bool{false, true} {
+		row := StrictAPIRecord{Provider: "anthropic", RequestBody: `{"messages":[]}`, ResponseBody: "{}"}
+		if fromResponse {
+			row.ResponseBody = `{"content":[` + toolUse + `]}`
+		} else {
+			row.RequestBody = `{"messages":[{"role":"assistant","content":[` + toolUse + `]}]}`
+		}
+		before := row.ResponseBody
+		stats := enrichStrictAPIRecord(&row, p, 1)
+		require.EqualValues(t, 1, stats.Filled)
+		require.Contains(t, row.RequestBody, `"description":"exact"`)
+		require.NotContains(t, row.RequestBody, "rounded")
+		require.Equal(t, before, row.ResponseBody)
+	}
 }
 
 func TestShardWriterStateWaitsForQueuedShardCompression(t *testing.T) {

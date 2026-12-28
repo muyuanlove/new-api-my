@@ -91,17 +91,18 @@ type SessionTrajectory struct {
 }
 
 type ConversationExportSummary struct {
-	Mode                         string           `json:"mode"`
-	TotalCapturedRecords         int64            `json:"total_captured_records"`
-	APIExportableRecords         int64            `json:"api_exportable_records"`
-	InvalidRecordsByReason       map[string]int64 `json:"invalid_records_by_reason"`
-	TotalSessions                int64            `json:"total_sessions"`
-	SessionExportableSessions    int64            `json:"session_exportable_sessions"`
-	RejectedSessionsByReason     map[string]int64 `json:"rejected_sessions_by_reason"`
-	LowConfidenceSessionIDs      int64            `json:"low_confidence_session_ids"`
-	StreamReconstructionFailures int64            `json:"stream_reconstruction_failures"`
-	DuplicateRemovedCount        int64            `json:"duplicate_removed_count"`
-	SubsequenceRemovedCount      int64            `json:"subsequence_removed_count"`
+	ToolFill                     *ConversationToolFillStats `json:"tool_fill,omitempty"`
+	Mode                         string                     `json:"mode"`
+	TotalCapturedRecords         int64                      `json:"total_captured_records"`
+	APIExportableRecords         int64                      `json:"api_exportable_records"`
+	InvalidRecordsByReason       map[string]int64           `json:"invalid_records_by_reason"`
+	TotalSessions                int64                      `json:"total_sessions"`
+	SessionExportableSessions    int64                      `json:"session_exportable_sessions"`
+	RejectedSessionsByReason     map[string]int64           `json:"rejected_sessions_by_reason"`
+	LowConfidenceSessionIDs      int64                      `json:"low_confidence_session_ids"`
+	StreamReconstructionFailures int64                      `json:"stream_reconstruction_failures"`
+	DuplicateRemovedCount        int64                      `json:"duplicate_removed_count"`
+	SubsequenceRemovedCount      int64                      `json:"subsequence_removed_count"`
 }
 
 type ConversationLogDiskSpaceStatus struct {
@@ -888,7 +889,7 @@ func ExportConversationLogsJSONL(ctx context.Context, writer io.Writer, query mo
 					continue
 				}
 				requestBody := prepared.EffectiveRequestBody()
-				pool.addRequestBody(item.Provider, requestBody)
+				pool.addRecord(item, declaredAPITools(requestBody))
 				itemBytes := estimateConversationLogMemoryBytes(item)
 				if int64(len(bufferedRecords)) >= summaryInMemoryRecordCap || bufferedBytes+itemBytes > summaryInMemoryBytesCap {
 					return fmt.Errorf("api_hijack_jsonl direct export is limited to %d eligible records / %s retained payload bytes; use sharded export jobs for large exports", summaryInMemoryRecordCap, formatBytesForError(summaryInMemoryBytesCap))
@@ -911,13 +912,10 @@ func ExportConversationLogsJSONL(ctx context.Context, writer io.Writer, query mo
 		if err != nil {
 			return exportedIDs, summary, err
 		}
+		summary.ToolFill = &ConversationToolFillStats{}
 		for _, entry := range bufferedRecords {
 			record := entry.record
-			if !pool.empty() {
-				var response map[string]interface{}
-				_ = common.Unmarshal([]byte(record.ResponseBody), &response)
-				record.RequestBody = applyCrossSessionToolFill(record.Provider, record.RequestBody, response, pool)
-			}
+			summary.ToolFill.add(enrichStrictAPIRecord(&record, pool, entry.id))
 			data, err := common.Marshal(record)
 			if err != nil {
 				return exportedIDs, summary, err
@@ -1325,98 +1323,6 @@ func orderedResponsesItems(itemsByIndex map[int]map[string]interface{}, fallback
 	return out
 }
 
-func reconstructClaudeStream(chunks []string) (string, []string) {
-	content := make([]interface{}, 0)
-	textByIndex := map[int]string{}
-	toolByIndex := map[int]map[string]interface{}{}
-	usage := interface{}(nil)
-	id := ""
-	modelName := ""
-	stopReason := interface{}(nil)
-	parsed := 0
-	for _, payload := range chunks {
-		var obj map[string]interface{}
-		if err := common.Unmarshal([]byte(payload), &obj); err != nil {
-			continue
-		}
-		parsed++
-		if message, ok := asMap(obj["message"]); ok {
-			if id == "" {
-				id = asString(message["id"])
-			}
-			if modelName == "" {
-				modelName = asString(message["model"])
-			}
-			if message["usage"] != nil {
-				usage = message["usage"]
-			}
-		}
-		if obj["usage"] != nil {
-			usage = obj["usage"]
-		}
-		if obj["stop_reason"] != nil {
-			stopReason = obj["stop_reason"]
-		}
-		idx := int(asFloat(obj["index"]))
-		if block, ok := asMap(obj["content_block"]); ok {
-			blockType := asString(block["type"])
-			if blockType == "tool_use" {
-				toolByIndex[idx] = cloneMap(block)
-			} else {
-				textByIndex[idx] += asString(block["text"])
-			}
-		}
-		if delta, ok := asMap(obj["delta"]); ok {
-			if text := asString(delta["text"]); text != "" {
-				textByIndex[idx] += text
-			}
-			if partial := asString(delta["partial_json"]); partial != "" {
-				tool := toolByIndex[idx]
-				if tool == nil {
-					tool = map[string]interface{}{"type": "tool_use"}
-					toolByIndex[idx] = tool
-				}
-				input := ""
-				if current, ok := tool["input"].(string); ok {
-					input = current
-				}
-				tool["input"] = input + partial
-			}
-		}
-	}
-	if parsed == 0 {
-		return "", []string{"stream_reconstruction_invalid_json"}
-	}
-	for _, idx := range sortedIntKeys(textByIndex) {
-		if textByIndex[idx] != "" {
-			content = append(content, map[string]interface{}{"type": "text", "text": textByIndex[idx]})
-		}
-	}
-	for _, idx := range sortedIntKeys(toolByIndex) {
-		tool := toolByIndex[idx]
-		if rawInput, ok := tool["input"].(string); ok {
-			var parsedInput interface{}
-			if err := common.Unmarshal([]byte(rawInput), &parsedInput); err == nil {
-				tool["input"] = parsedInput
-			}
-		}
-		content = append(content, tool)
-	}
-	body := map[string]interface{}{
-		"id":            id,
-		"type":          "message",
-		"role":          "assistant",
-		"model":         modelName,
-		"content":       content,
-		"stop_reason":   stopReason,
-		"stop_sequence": nil,
-	}
-	if usage != nil {
-		body["usage"] = usage
-	}
-	return mustJSONString(body), nil
-}
-
 func reconstructGeminiStream(chunks []string) (string, []string) {
 	parts := make([]interface{}, 0)
 	usage := interface{}(nil)
@@ -1498,7 +1404,7 @@ func newBatchSessionToolPool(records []*model.ConversationLog) *sessionToolPool 
 		if record == nil {
 			continue
 		}
-		pool.addRequestBody(record.Provider, effectiveConversationRequestBody(record))
+		pool.addRecord(record, declaredAPITools(effectiveConversationRequestBody(record)))
 	}
 	return pool
 }
@@ -1563,8 +1469,10 @@ func buildSessionCandidateWithPool(sessionID string, records []*model.Conversati
 	messages = normalizeSessionMessagesForExport(messages)
 	messages = dedupeAdjacentMessages(messages)
 	messages = normalizeSessionToolPairingIDs(messages)
+	if pool != nil && len(records) > 0 {
+		fillMissingSessionToolDefinitionsFromPool(toolsByName, messages, pool, pool.recordSession(records[0].Id, sessionID))
+	}
 	fillMissingSessionToolDefinitions(toolsByName, messages)
-	fillMissingSessionToolDefinitionsFromPool(toolsByName, messages, pool)
 	tools := make([]SessionTool, 0, len(toolsByName))
 	for _, tool := range toolsByName {
 		tools = append(tools, tool)
@@ -1877,7 +1785,7 @@ func extractGeminiTools(request map[string]interface{}) []SessionTool {
 		tools = append(tools, SessionTool{
 			Name:        name,
 			Description: asString(decl["description"]),
-			Parameters:  jsonStringValue(decl["parameters"]),
+			Parameters:  jsonStringValue(firstNonNil(decl["parameters"], decl["parametersJsonSchema"], decl["parameters_json_schema"])),
 		})
 	}
 	return tools
@@ -2293,7 +2201,7 @@ func extractGeminiToolDecls(request map[string]interface{}) []map[string]interfa
 		if !ok {
 			continue
 		}
-		for _, declValue := range asSlice(tool["functionDeclarations"]) {
+		for _, declValue := range extractGeminiToolDeclsFromTool(tool) {
 			if decl, ok := asMap(declValue); ok {
 				decls = append(decls, decl)
 			}

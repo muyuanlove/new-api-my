@@ -1,5 +1,16 @@
 {
   "translation": {
+    "Tool definition coverage": "工具定义补全",
+    "Checked records: {{value}}": "已复查记录：{{value}}",
+    "Unchecked records: {{value}}": "未能复查的记录：{{value}}",
+    "Definitions filled": "补全成功",
+    "Same session: {{value}}": "同一会话：{{value}}",
+    "Other sessions: {{value}}": "其他会话：{{value}}",
+    "No missing definitions": "没有缺失的工具定义",
+    "{{tools}} unresolved in {{records}} records": "仍有 {{records}} 条记录缺少 {{tools}} 项定义",
+    "Ambiguous: {{value}}": "同名歧义：{{value}}",
+    "Incompatible: {{value}}": "参数或类型不符：{{value}}",
+    "Each missing tool name is counted once per checked record. Unresolved records are retained.": "每条已复查记录中，同一个缺失工具名只计一次。未补齐的记录仍会保留。",
     "SFTP connection": "SFTP 连接",
     "Server address": "服务器地址",
     "Port": "端口",

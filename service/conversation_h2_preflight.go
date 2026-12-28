@@ -6,7 +6,10 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"sync"
 	"unicode"
+
+	"github.com/tidwall/gjson"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
@@ -666,295 +669,64 @@ func effectiveConversationRequestBody(log *model.ConversationLog) string {
 	if log == nil {
 		return ""
 	}
-	parsed := parseConversationAPIRecordBodies(log)
-	return completeConversationRequestBodyParsed(
-		log.Provider,
-		strings.TrimSpace(log.RequestBody),
-		parsed.Request,
-		parsed.Response,
-		log.ClientRequestBody,
-		log.UpstreamRequestBody,
-	)
+	return completeConversationRequestBody(log.Provider, log.RequestBody, log.ResponseBody, log.ClientRequestBody, log.UpstreamRequestBody)
 }
 
 func completeConversationRequestBody(provider, requestBody, responseBody string, extraRequestBodies ...string) string {
 	requestBody = strings.TrimSpace(requestBody)
-	if requestBody == "" {
+	if !gjson.Valid(requestBody) || !gjson.Parse(requestBody).IsObject() {
 		return requestBody
 	}
-	var request map[string]interface{}
-	if err := common.Unmarshal([]byte(requestBody), &request); err != nil {
+	wire := toolWireFor(provider, requestBody)
+	tools := readAPITools(requestBody, wire, true)
+	if tools == nil {
 		return requestBody
 	}
-	var response map[string]interface{}
-	_ = common.Unmarshal([]byte(responseBody), &response)
-	return completeConversationRequestBodyParsed(provider, requestBody, request, response, extraRequestBodies...)
-}
-
-func completeConversationRequestBodyParsed(provider, requestBody string, request map[string]interface{}, response map[string]interface{}, extraRequestBodies ...string) string {
-	toolsByName := make(map[string]SessionTool)
-	requestBody = strings.TrimSpace(requestBody)
-	if requestBody == "" || request == nil {
-		return requestBody
-	}
-	for _, tool := range extractAllSessionTools(request, provider) {
-		mergeSessionToolDefinition(toolsByName, tool)
-	}
+	// Recover declarations from the same API exchange before the raw copies
+	// are discarded. Do not mix conflicting client and upstream schemas.
+	extra := newSessionToolPool()
 	for _, body := range extraRequestBodies {
 		body = strings.TrimSpace(body)
-		if body == "" || body == requestBody {
-			continue
-		}
-		var source map[string]interface{}
-		if err := common.Unmarshal([]byte(body), &source); err != nil {
-			continue
-		}
-		for _, tool := range extractAllSessionTools(source, provider) {
-			mergeSessionToolDefinition(toolsByName, tool)
+		if body != "" && body != requestBody && gjson.Valid(body) {
+			extra.addRequestBody(provider, body)
 		}
 	}
-
-	systemPrompt := extractSystemPrompt(request)
-	messages := make([]SessionMessage, 0)
-	messages = append(messages, extractRequestMessages(request, provider, &systemPrompt)...)
-	messages = append(messages, extractResponseMessages(response, provider)...)
-	fillMissingSessionToolDefinitions(toolsByName, messages)
-	if len(toolsByName) == 0 {
-		return requestBody
+	// Only the standalone Chat compatibility formatter uses the built-in
+	// catalog. Capture and export supply exchange slots (even when empty).
+	standaloneChat := wire == toolChat && len(extraRequestBodies) == 0
+	if extra.empty() && !standaloneChat {
+		return tools.write(requestBody)
 	}
-	if !injectRequestToolDefinitions(request, provider, toolsByName) {
-		return requestBody
-	}
-	data, err := common.Marshal(request)
-	if err != nil {
-		return requestBody
-	}
-	return string(data)
-}
-
-func extractAllSessionTools(request map[string]interface{}, provider string) []SessionTool {
-	tools := make([]SessionTool, 0)
-	tools = append(tools, extractSessionTools(request, provider)...)
-	if provider != "openai" {
-		tools = append(tools, extractOpenAITools(request)...)
-	}
-	if provider != "anthropic" {
-		tools = append(tools, extractClaudeTools(request)...)
-	}
-	if provider != "google" {
-		tools = append(tools, extractGeminiTools(request)...)
-	}
-	return tools
-}
-
-func injectRequestToolDefinitions(request map[string]interface{}, provider string, toolsByName map[string]SessionTool) bool {
-	switch provider {
-	case "anthropic":
-		return injectClaudeToolDefinitions(request, toolsByName)
-	case "google":
-		return injectGeminiToolDefinitions(request, toolsByName)
-	default:
-		return injectOpenAIToolDefinitions(request, toolsByName)
-	}
-}
-
-func injectOpenAIToolDefinitions(request map[string]interface{}, toolsByName map[string]SessionTool) bool {
-	tools := cloneInterfaceSlice(asSlice(request["tools"]))
-	seen := make(map[string]struct{})
-	changed := false
-	for i, value := range tools {
-		tool, ok := asMap(value)
-		if !ok {
-			continue
-		}
-		fn, _ := asMap(tool["function"])
-		name := firstNonEmpty(asString(fn["name"]), asString(tool["name"]))
-		norm := normalizeH2ToolName(name)
-		if norm == "" {
-			continue
-		}
-		seen[norm] = struct{}{}
-		def, ok := toolsByName[norm]
-		if !ok || !isCompleteSessionTool(def) {
-			continue
-		}
-		if fn == nil {
-			fn = map[string]interface{}{}
-			tool["function"] = fn
-		}
-		if strings.TrimSpace(asString(fn["name"])) == "" {
-			fn["name"] = def.Name
-			changed = true
-		}
-		if strings.TrimSpace(asString(fn["description"])) == "" {
-			fn["description"] = def.Description
-			changed = true
-		}
-		if _, ok := fn["parameters"]; !ok || strings.TrimSpace(jsonStringValue(fn["parameters"])) == "" {
-			fn["parameters"] = sessionToolParametersValue(def)
-			changed = true
-		}
-		tools[i] = tool
-	}
-	for norm, def := range toolsByName {
-		if _, ok := seen[norm]; ok || !isCompleteSessionTool(def) {
-			continue
-		}
-		tools = append(tools, openAIRequestToolDefinition(def))
-		changed = true
-	}
-	if changed {
-		request["tools"] = tools
-	}
-	return changed
-}
-
-func injectClaudeToolDefinitions(request map[string]interface{}, toolsByName map[string]SessionTool) bool {
-	tools := cloneInterfaceSlice(asSlice(request["tools"]))
-	seen := make(map[string]struct{})
-	changed := false
-	for i, value := range tools {
-		tool, ok := asMap(value)
-		if !ok {
-			continue
-		}
-		name := asString(tool["name"])
-		norm := normalizeH2ToolName(name)
-		if norm == "" {
-			continue
-		}
-		seen[norm] = struct{}{}
-		def, ok := toolsByName[norm]
-		if !ok || !isCompleteSessionTool(def) {
-			continue
-		}
-		if strings.TrimSpace(asString(tool["description"])) == "" {
-			tool["description"] = def.Description
-			changed = true
-		}
-		if _, ok := tool["input_schema"]; !ok || strings.TrimSpace(jsonStringValue(tool["input_schema"])) == "" {
-			tool["input_schema"] = sessionToolParametersValue(def)
-			changed = true
-		}
-		tools[i] = tool
-	}
-	for norm, def := range toolsByName {
-		if _, ok := seen[norm]; ok || !isCompleteSessionTool(def) {
-			continue
-		}
-		tools = append(tools, claudeRequestToolDefinition(def))
-		changed = true
-	}
-	if changed {
-		request["tools"] = tools
-	}
-	return changed
-}
-
-func injectGeminiToolDefinitions(request map[string]interface{}, toolsByName map[string]SessionTool) bool {
-	tools := cloneInterfaceSlice(asSlice(request["tools"]))
-	decls := make([]interface{}, 0)
-	seen := make(map[string]struct{})
-	changed := false
-	for _, value := range tools {
-		tool, ok := asMap(value)
-		if !ok {
-			continue
-		}
-		for _, declValue := range extractGeminiToolDeclsFromTool(tool) {
-			decl, ok := asMap(declValue)
-			if !ok {
+	calls := calledAPITools(wire, requestBody, responseBody)
+	for _, name := range sortedStringKeys(extra.byName) {
+		use := calls[name]
+		if use == nil {
+			if len(extra.byName[name]) != 1 {
 				continue
 			}
-			name := asString(decl["name"])
-			norm := normalizeH2ToolName(name)
-			if norm == "" {
-				continue
+			for def := range extra.byName[name] {
+				tools.supply(def)
 			}
-			seen[norm] = struct{}{}
-			def, ok := toolsByName[norm]
-			if !ok || !isCompleteSessionTool(def) {
-				continue
-			}
-			if strings.TrimSpace(asString(decl["description"])) == "" {
-				decl["description"] = def.Description
-				changed = true
-			}
-			if _, ok := decl["parameters"]; !ok || strings.TrimSpace(jsonStringValue(decl["parameters"])) == "" {
-				decl["parameters"] = sessionToolParametersValue(def)
-				changed = true
-			}
-		}
-	}
-	for norm, def := range toolsByName {
-		if _, ok := seen[norm]; ok || !isCompleteSessionTool(def) {
 			continue
 		}
-		decls = append(decls, geminiFunctionDeclaration(def))
-		changed = true
+		if def, result := extra.resolve("", name, use, tools.byName[name]); result == toolCrossSession {
+			tools.supply(def)
+		}
 	}
-	if len(decls) > 0 {
-		tools = append(tools, map[string]interface{}{"functionDeclarations": decls})
+	if !standaloneChat {
+		return tools.write(requestBody)
 	}
-	if changed {
-		request["tools"] = tools
+	// The catalog is not evidence and must never be lent to other sessions.
+	for _, name := range sortedStringKeys(calls) {
+		if _, present := tools.byName[name]; present || calls[name].custom || calls[name].mixed || len(extra.byName[name]) != 0 {
+			continue
+		}
+		if def, ok := cachedStandardTools()[normalizeH2ToolName(name)]; ok && strings.EqualFold(name, def.Name) {
+			def.Name = name
+			tools.supply(apiToolDefinition{SessionTool: def})
+		}
 	}
-	return changed
-}
-
-func extractGeminiToolDeclsFromTool(tool map[string]interface{}) []interface{} {
-	if tool == nil {
-		return nil
-	}
-	return asSlice(tool["functionDeclarations"])
-}
-
-func cloneInterfaceSlice(values []interface{}) []interface{} {
-	if len(values) == 0 {
-		return nil
-	}
-	out := make([]interface{}, len(values))
-	copy(out, values)
-	return out
-}
-
-func openAIRequestToolDefinition(tool SessionTool) map[string]interface{} {
-	return map[string]interface{}{
-		"type": "function",
-		"function": map[string]interface{}{
-			"name":        tool.Name,
-			"description": tool.Description,
-			"parameters":  sessionToolParametersValue(tool),
-		},
-	}
-}
-
-func claudeRequestToolDefinition(tool SessionTool) map[string]interface{} {
-	return map[string]interface{}{
-		"name":         tool.Name,
-		"description":  tool.Description,
-		"input_schema": sessionToolParametersValue(tool),
-	}
-}
-
-func geminiFunctionDeclaration(tool SessionTool) map[string]interface{} {
-	return map[string]interface{}{
-		"name":        tool.Name,
-		"description": tool.Description,
-		"parameters":  sessionToolParametersValue(tool),
-	}
-}
-
-func sessionToolParametersValue(tool SessionTool) interface{} {
-	var value interface{}
-	if err := common.Unmarshal([]byte(tool.Parameters), &value); err == nil && value != nil {
-		return value
-	}
-	return map[string]interface{}{
-		"type":                 "object",
-		"properties":           map[string]interface{}{},
-		"additionalProperties": true,
-	}
+	return tools.write(requestBody)
 }
 
 func fillMissingSessionToolDefinitions(toolsByName map[string]SessionTool, messages []SessionMessage) {
@@ -972,152 +744,29 @@ func fillMissingSessionToolDefinitions(toolsByName map[string]SessionTool, messa
 	}
 }
 
-// fillMissingSessionToolDefinitionsFromPool borrows complete definitions from a
-// batch pool for any called tool still lacking one after built-in fill (step 2).
-// No-op for a nil/empty pool.
-func fillMissingSessionToolDefinitionsFromPool(toolsByName map[string]SessionTool, messages []SessionMessage, pool *sessionToolPool) {
+// Session exports share the batch resolver. Session-local tools still win;
+// a fallback template must not mask a real declaration.
+func fillMissingSessionToolDefinitionsFromPool(toolsByName map[string]SessionTool, messages []SessionMessage, pool *sessionToolPool, sessionID string) {
 	if pool.empty() {
 		return
 	}
-	for _, name := range collectH2CalledTools(messages) {
+	calls := calledSessionTools(messages)
+	for _, name := range sortedStringKeys(calls) {
 		norm := normalizeH2ToolName(name)
-		if norm == "" {
+		existing := apiToolSlot{apiToolDefinition: apiToolDefinition{SessionTool: toolsByName[norm]}}
+		if norm == "" || existing.complete() && !existing.template() {
 			continue
 		}
-		if existing, ok := toolsByName[norm]; ok && isCompleteSessionTool(existing) {
-			continue
-		}
-		if def, ok := pool.lookup(name); ok {
-			mergeSessionToolDefinition(toolsByName, def)
+		def, status := pool.resolve(sessionID, name, calls[name], existing)
+		if status == toolSameSession || status == toolCrossSession {
+			toolsByName[norm] = def.SessionTool
 		}
 	}
 }
 
-// sessionToolPool holds real, complete tool definitions harvested from the tools
-// arrays that sessions in one export batch actually declared, keyed by
-// normalized tool name. It backs cross-session tool fill (step 2): a session
-// that calls tool T without declaring it can borrow T's definition from another
-// session in the SAME batch that DID declare it. Only complete definitions
-// (isCompleteSessionTool) are stored — never placeholders and never anything
-// reverse-constructed from call arguments — so a borrowed definition is always
-// a genuine schema the provider emitted. A nil pool is inert: every method is a
-// no-op, which is how the CrossSessionToolFill kill-switch disables the feature.
-type sessionToolPool struct {
-	byName map[string]SessionTool
-}
-
-func newSessionToolPool() *sessionToolPool {
-	return &sessionToolPool{byName: make(map[string]SessionTool)}
-}
-
-// addTools records every complete definition in tools, keeping the highest-rank
-// definition seen per name.
-func (p *sessionToolPool) addTools(tools []SessionTool) {
-	if p == nil {
-		return
-	}
-	for _, tool := range tools {
-		norm := normalizeH2ToolName(tool.Name)
-		if norm == "" || !isCompleteSessionTool(tool) {
-			continue
-		}
-		if existing, ok := p.byName[norm]; !ok || sessionToolDefinitionRank(tool) > sessionToolDefinitionRank(existing) {
-			p.byName[norm] = tool
-		}
-	}
-}
-
-// extractSessionToolsFromRequestBody harvests declared tool definitions from one
-// request body across all provider layouts. It is pure (no shared state), so an
-// export scan can run it across a worker pool and merge the results into the pool
-// sequentially afterwards via addTools.
-func extractSessionToolsFromRequestBody(provider, requestBody string) []SessionTool {
-	requestBody = strings.TrimSpace(requestBody)
-	if requestBody == "" {
-		return nil
-	}
-	var request map[string]interface{}
-	if err := common.Unmarshal([]byte(requestBody), &request); err != nil {
-		return nil
-	}
-	return extractAllSessionTools(request, provider)
-}
-
-// addRequestBody harvests declared tool definitions from one request body across
-// all provider layouts, so a batch pass can accumulate the pool cheaply.
-func (p *sessionToolPool) addRequestBody(provider, requestBody string) {
-	if p == nil {
-		return
-	}
-	p.addTools(extractSessionToolsFromRequestBody(provider, requestBody))
-}
-
-// lookup returns a complete cross-session definition for name, renamed to the
-// exact called name so attribution matches. ok is false for a nil/empty pool or
-// an unknown name.
-func (p *sessionToolPool) lookup(name string) (SessionTool, bool) {
-	if p == nil {
-		return SessionTool{}, false
-	}
-	def, ok := p.byName[normalizeH2ToolName(name)]
-	if !ok {
-		return SessionTool{}, false
-	}
-	def.Name = strings.TrimSpace(name)
-	return def, true
-}
-
-func (p *sessionToolPool) empty() bool {
-	return p == nil || len(p.byName) == 0
-}
-
-// applyCrossSessionToolFill injects definitions for called-but-undefined tools
-// in requestBody using the batch pool, for records whose per-session + standard-
-// table + prefix-family fill still left an attribution gap (the ~7% of tools
-// that no built-in definition covers but another session in the batch declared).
-// It returns the original body unchanged when the pool is empty, the body does
-// not parse, no called tool is both undefined and present in the pool, or
-// injection changes nothing — so it is safe to call unconditionally.
-func applyCrossSessionToolFill(provider, requestBody string, response map[string]interface{}, pool *sessionToolPool) string {
-	if pool.empty() {
-		return requestBody
-	}
-	trimmed := strings.TrimSpace(requestBody)
-	if trimmed == "" {
-		return requestBody
-	}
-	var request map[string]interface{}
-	if err := common.Unmarshal([]byte(trimmed), &request); err != nil {
-		return requestBody
-	}
-
-	systemPrompt := extractSystemPrompt(request)
-	messages := make([]SessionMessage, 0)
-	messages = append(messages, extractRequestMessages(request, provider, &systemPrompt)...)
-	messages = append(messages, extractResponseMessages(response, provider)...)
-
-	// Only borrow for tools that are still undefined after built-in fill.
-	h2 := checkH2Messages(messages, extractSessionTools(request, provider), systemPrompt)
-	if len(h2.UndefinedTools) == 0 {
-		return requestBody
-	}
-	borrow := make(map[string]SessionTool)
-	for _, name := range h2.UndefinedTools {
-		if def, ok := pool.lookup(name); ok {
-			mergeSessionToolDefinition(borrow, def)
-		}
-	}
-	if len(borrow) == 0 {
-		return requestBody
-	}
-	if !injectRequestToolDefinitions(request, provider, borrow) {
-		return requestBody
-	}
-	data, err := common.Marshal(request)
-	if err != nil {
-		return requestBody
-	}
-	return string(data)
+func applyCrossSessionToolFill(provider, requestBody string, response map[string]any, pool *sessionToolPool) string {
+	body, _ := enrichAPITools(provider, "", requestBody, common.RawMessage(mustJSONString(response)), pool)
+	return body
 }
 
 func mergeSessionToolDefinition(toolsByName map[string]SessionTool, tool SessionTool) {
@@ -1211,7 +860,7 @@ func standardSessionToolDefinition(name string) (SessionTool, bool) {
 	if name == "" {
 		return SessionTool{}, false
 	}
-	defs := standardSessionToolDefinitions()
+	defs := cachedStandardTools()
 	if def, ok := defs[normalizeH2ToolName(name)]; ok {
 		def.Name = name
 		return def, true
@@ -1273,6 +922,8 @@ func platformToolFamilyDefinition(name string) (SessionTool, bool) {
 	}
 	return SessionTool{}, false
 }
+
+var cachedStandardTools = sync.OnceValue(standardSessionToolDefinitions)
 
 func standardSessionToolDefinitions() map[string]SessionTool {
 	def := func(name, description string, properties map[string]string, required ...string) SessionTool {
