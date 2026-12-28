@@ -697,32 +697,34 @@ func completeConversationRequestBody(provider, requestBody, responseBody string,
 	if extra.empty() && !standaloneChat {
 		return tools.write(requestBody)
 	}
-	calls := calledAPITools(wire, requestBody, responseBody)
-	for _, name := range sortedStringKeys(extra.byName) {
-		use := calls[name]
+	calls := tools.calledTools(requestBody, responseBody)
+	var selected []apiToolDefinition
+	for _, ref := range sortedToolRefs(extra.byName) {
+		use := calls[ref]
 		if use == nil {
-			if len(extra.byName[name]) != 1 {
+			if len(extra.byName[ref]) != 1 {
 				continue
 			}
-			for def := range extra.byName[name] {
-				tools.supply(def)
+			for def := range extra.byName[ref] {
+				selected = append(selected, def)
 			}
 			continue
 		}
-		if def, result := extra.resolve("", name, use, tools.byName[name]); result == toolCrossSession {
-			tools.supply(def)
+		if def, result := extra.resolve("", ref, use, tools.recipient(ref)); result == toolCrossSession {
+			selected = append(selected, def)
 		}
 	}
+	tools.supplyAll(selected)
 	if !standaloneChat {
 		return tools.write(requestBody)
 	}
 	// The catalog is not evidence and must never be lent to other sessions.
-	for _, name := range sortedStringKeys(calls) {
-		if _, present := tools.byName[name]; present || calls[name].custom || calls[name].mixed || len(extra.byName[name]) != 0 {
+	for _, ref := range sortedToolRefs(calls) {
+		if _, present := tools.byName[ref]; present || calls[ref].custom || calls[ref].mixed || len(extra.byName[ref]) != 0 {
 			continue
 		}
-		if def, ok := cachedStandardTools()[normalizeH2ToolName(name)]; ok && strings.EqualFold(name, def.Name) {
-			def.Name = name
+		if def, ok := cachedStandardTools()[normalizeH2ToolName(ref.name)]; ok && strings.EqualFold(ref.name, def.Name) {
+			def.Name = ref.name
 			tools.supply(apiToolDefinition{SessionTool: def})
 		}
 	}
@@ -751,13 +753,13 @@ func fillMissingSessionToolDefinitionsFromPool(toolsByName map[string]SessionToo
 		return
 	}
 	calls := calledSessionTools(messages)
-	for _, name := range sortedStringKeys(calls) {
-		norm := normalizeH2ToolName(name)
+	for _, ref := range sortedToolRefs(calls) {
+		norm := normalizeH2ToolName(ref.name)
 		existing := apiToolSlot{apiToolDefinition: apiToolDefinition{SessionTool: toolsByName[norm]}}
 		if norm == "" || existing.complete() && !existing.template() {
 			continue
 		}
-		def, status := pool.resolve(sessionID, name, calls[name], existing)
+		def, status := pool.resolve(sessionID, ref, calls[ref], existing)
 		if status == toolSameSession || status == toolCrossSession {
 			toolsByName[norm] = def.SessionTool
 		}

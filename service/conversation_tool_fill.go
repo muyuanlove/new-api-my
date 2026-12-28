@@ -16,7 +16,7 @@ import (
 // e.g. foo-bar and foo_bar distinct. Store each schema once, not once per row.
 type sessionToolPool struct {
 	ownerByID map[int]int
-	byName    map[string]map[apiToolDefinition]*toolCandidate
+	byName    map[toolRef]map[apiToolDefinition]*toolCandidate
 }
 
 type toolCandidate struct {
@@ -25,7 +25,7 @@ type toolCandidate struct {
 }
 
 func newSessionToolPool() *sessionToolPool {
-	return &sessionToolPool{ownerByID: make(map[int]int), byName: make(map[string]map[apiToolDefinition]*toolCandidate)}
+	return &sessionToolPool{ownerByID: make(map[int]int), byName: make(map[toolRef]map[apiToolDefinition]*toolCandidate)}
 }
 
 func (p *sessionToolPool) empty() bool { return p == nil || len(p.byName) == 0 }
@@ -57,10 +57,10 @@ func (p *sessionToolPool) addTools(sessionID string, tools []apiToolDefinition) 
 		if !def.complete() || def.template() {
 			continue
 		}
-		options := p.byName[def.Name]
+		options := p.byName[def.ref()]
 		if options == nil {
 			options = make(map[apiToolDefinition]*toolCandidate)
-			p.byName[def.Name] = options
+			p.byName[def.ref()] = options
 		}
 		candidate := options[def]
 		if candidate == nil {
@@ -92,17 +92,17 @@ type toolUse struct {
 	arguments []string
 }
 
-type calledTools map[string]*toolUse
+type calledTools map[toolRef]*toolUse
 
-func (calls calledTools) observe(name, arguments string, custom bool) {
-	name = strings.TrimSpace(name)
-	if name == "" {
+func (calls calledTools) observe(ref toolRef, arguments string, custom bool) {
+	ref.name = strings.TrimSpace(ref.name)
+	if ref.name == "" {
 		return
 	}
-	use := calls[name]
+	use := calls[ref]
 	if use == nil {
 		use = &toolUse{custom: custom}
-		calls[name] = use
+		calls[ref] = use
 	}
 	if use.custom != custom {
 		use.mixed = true
@@ -119,7 +119,7 @@ func calledSessionTools(messages []SessionMessage) calledTools {
 			continue
 		}
 		for _, c := range msg.ToolCalls {
-			calls.observe(c.Name, c.Arguments, false)
+			calls.observe(toolRef{name: c.Name}, c.Arguments, false)
 		}
 	}
 	return calls
@@ -128,7 +128,20 @@ func calledSessionTools(messages []SessionMessage) calledTools {
 // Inspect only structured tool calls, not text or tool results. Take native
 // argument objects from the original JSON. Re-encoding a map containing
 // float64 here can make two neighbouring large integers select the wrong tool.
-func calledAPITools(wire apiToolWire, request, response string) calledTools {
+func (s *apiToolSet) calledTools(request, response string) calledTools {
+	wire := s.wire
+	refFor := func(fn gjson.Result) toolRef {
+		ref := toolRef{name: fn.Get("name").Str}
+		if wire == toolResponses {
+			ref.namespace = fn.Get("namespace").Str
+			// A deferred top-level tool can identify itself as the namespace.
+			// An explicit local group of that name always wins.
+			if ref.namespace == ref.name && s.groups[ref.namespace] == nil {
+				ref.namespace = ""
+			}
+		}
+		return ref
+	}
 	calls := make(calledTools)
 	each := func(list gjson.Result, visit func(gjson.Result)) {
 		if list.IsArray() {
@@ -144,7 +157,7 @@ func calledAPITools(wire apiToolWire, request, response string) calledTools {
 		if args.Type == gjson.String {
 			raw = args.Str
 		}
-		calls.observe(fn.Get("name").Str, raw, false)
+		calls.observe(refFor(fn), raw, false)
 	}
 	switch wire {
 	case toolResponses:
@@ -153,7 +166,7 @@ func calledAPITools(wire apiToolWire, request, response string) calledTools {
 			case "function_call":
 				call(item, "arguments")
 			case "custom_tool_call":
-				calls.observe(item.Get("name").Str, "", true)
+				calls.observe(refFor(item), "", true)
 			}
 		}
 		each(gjson.Get(request, "input"), observe)
@@ -210,7 +223,7 @@ func calledAPITools(wire apiToolWire, request, response string) calledTools {
 }
 
 // ConversationToolFillStats describes the strict API copy after same-exchange
-// recovery. Count each called name once per row, not once per invocation or
+// recovery. Count each qualified name once per row, not once per invocation or
 // destination. A record with no source is still exported.
 type ConversationToolFillStats struct {
 	CheckedRecords   int64   `json:"checked_records"`
@@ -244,8 +257,8 @@ func (s *ConversationToolFillStats) add(v ConversationToolFillStats) {
 	}
 }
 
-func (s *apiToolSet) covers(name string, use *toolUse) bool {
-	slot := s.byName[name]
+func (s *apiToolSet) covers(ref toolRef, use *toolUse) bool {
+	slot := s.byName[ref]
 	return !use.mixed && slot.custom == use.custom && slot.complete() && !slot.template()
 }
 
@@ -258,18 +271,19 @@ func enrichAPITools(provider, sessionID, body string, response common.RawMessage
 	if tools == nil {
 		return body, ConversationToolFillStats{UncheckedRecords: 1}
 	}
-	calls := calledAPITools(wire, body, string(response))
+	calls := tools.calledTools(body, string(response))
 	stats := ConversationToolFillStats{CheckedRecords: 1}
-	decisions := make(map[string]toolResolution)
-	for _, name := range sortedStringKeys(calls) {
-		use := calls[name]
-		if tools.covers(name, use) {
+	decisions := make(map[toolRef]toolResolution)
+	var selected []apiToolDefinition
+	for _, ref := range sortedToolRefs(calls) {
+		use := calls[ref]
+		if tools.covers(ref, use) {
 			continue
 		}
-		def, status := pool.resolve(sessionID, name, use, tools.byName[name])
-		decisions[name] = status
+		def, status := pool.resolve(sessionID, ref, use, tools.recipient(ref))
+		decisions[ref] = status
 		if status == toolSameSession || status == toolCrossSession {
-			tools.supply(def)
+			selected = append(selected, def)
 		}
 	}
 	if len(decisions) == 0 {
@@ -277,6 +291,7 @@ func enrichAPITools(provider, sessionID, body string, response common.RawMessage
 	}
 	stats.GapRecords = 1
 	stats.MissingBefore = int64(len(decisions))
+	conflicts := tools.supplyAll(selected)
 	result := tools.write(body)
 	// Verify the actual serialized, protocol-native declarations. Do not count
 	// a lookup hit, template, or tool mentioned only in the system prompt.
@@ -284,14 +299,16 @@ func enrichAPITools(provider, sessionID, body string, response common.RawMessage
 	if final == nil {
 		return body, ConversationToolFillStats{UncheckedRecords: 1}
 	}
-	for name, status := range decisions {
+	for ref, status := range decisions {
 		switch status {
 		case toolAmbiguous:
 			stats.Ambiguous++
 		case toolIncompatible:
 			stats.Incompatible++
 		case toolSameSession, toolCrossSession:
-			if final.covers(name, calls[name]) {
+			if conflicts[ref.namespace] {
+				stats.Ambiguous++
+			} else if final.covers(ref, calls[ref]) {
 				stats.Filled++
 				if status == toolSameSession {
 					stats.SameSession++
@@ -329,8 +346,8 @@ const (
 
 // Prefer the same session among compatible sources. Require every invocation of
 // the tool to fit; if equally good declarations disagree, do not pick by order.
-func (p *sessionToolPool) resolve(sessionID, name string, use *toolUse, local apiToolSlot) (apiToolDefinition, toolResolution) {
-	if p.empty() || len(p.byName[name]) == 0 {
+func (p *sessionToolPool) resolve(sessionID string, ref toolRef, use *toolUse, local apiToolSlot) (apiToolDefinition, toolResolution) {
+	if p.empty() || len(p.byName[ref]) == 0 {
 		return apiToolDefinition{}, noToolSource
 	}
 	if use.mixed || local.Name != "" && local.custom != use.custom {
@@ -351,7 +368,7 @@ func (p *sessionToolPool) resolve(sessionID, name string, use *toolUse, local ap
 	var best apiToolDefinition
 	var found, same, tied bool
 	bestScore := 0
-	for def, c := range p.byName[name] {
+	for def, c := range p.byName[ref] {
 		if def.custom != use.custom {
 			continue
 		}
@@ -375,10 +392,13 @@ func (p *sessionToolPool) resolve(sessionID, name string, use *toolUse, local ap
 		if !fits {
 			continue
 		}
+		if local.group.name != "" {
+			def.group = local.group
+		}
 		own := c.sessions[sessionID]
 		if !found || own && !same || own == same && score > bestScore {
 			best, found, same, tied, bestScore = def, true, own, false, score
-		} else if own == same && score == bestScore {
+		} else if own == same && score == bestScore && best != def {
 			tied = true
 		}
 	}

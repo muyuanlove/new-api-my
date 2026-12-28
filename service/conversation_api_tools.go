@@ -3,6 +3,7 @@ package service
 import (
 	"maps"
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
@@ -40,13 +41,40 @@ func toolWireFor(provider, body string) apiToolWire {
 	}
 }
 
+// OpenAI Responses identifies a member by both its namespace and name.
+// Use a typed key, not punctuation that could also be part of a tool name.
+type toolRef struct {
+	namespace string
+	name      string
+}
+
+func sortedToolRefs[V any](byRef map[toolRef]V) []toolRef {
+	return slices.SortedFunc(maps.Keys(byRef), func(a, b toolRef) int {
+		if a.namespace != b.namespace {
+			return strings.Compare(a.namespace, b.namespace)
+		}
+		return strings.Compare(a.name, b.name)
+	})
+}
+
+type toolGroup struct {
+	name        string
+	description string
+}
+
 // A custom Responses tool consumes free-form input. Its grammar must never
 // be replaced by a function schema, even when both tools have the same name.
 type apiToolDefinition struct {
 	SessionTool
-	custom bool
-	format string
-	strict string // distinguishes absent from explicit false
+	group           toolGroup
+	custom          bool
+	format          string
+	strict          string // distinguishes absent from explicit false
+	responseOptions string // native Responses options, including explicit false
+}
+
+func (d apiToolDefinition) ref() toolRef {
+	return toolRef{namespace: d.group.name, name: d.Name}
 }
 
 func (d apiToolDefinition) complete() bool {
@@ -57,7 +85,7 @@ func (d apiToolDefinition) complete() bool {
 }
 
 func (d apiToolDefinition) template() bool {
-	if d.custom || d.Name == "" {
+	if d.custom || d.Name == "" || d.group.name != "" {
 		return false
 	}
 	standard, ok := standardSessionToolDefinition(d.Name)
@@ -73,14 +101,15 @@ type apiToolSlot struct {
 type apiToolSet struct {
 	wire    apiToolWire
 	tools   []any
-	byName  map[string]apiToolSlot
+	byName  map[toolRef]apiToolSlot
+	groups  map[string]map[string]any
 	changed bool
 }
 
 // Decode only tools with exact JSON numbers. The shared analysis map uses
 // float64; marshalling it would also rewrite arguments in signed histories.
 func readAPITools(body string, wire apiToolWire, repair bool) *apiToolSet {
-	s := &apiToolSet{wire: wire, byName: make(map[string]apiToolSlot)}
+	s := &apiToolSet{wire: wire, byName: make(map[toolRef]apiToolSlot), groups: make(map[string]map[string]any)}
 	raw := gjson.Get(body, "tools")
 	if !raw.Exists() || raw.Type == gjson.Null {
 		return s
@@ -117,6 +146,12 @@ func readAPITools(body string, wire apiToolWire, repair bool) *apiToolSet {
 			}
 		}
 		typ, _ := t["type"].(string)
+		if typ == "namespace" && (wire == toolSource || wire == toolResponses) {
+			if !s.readNamespace(t, repair) {
+				return nil
+			}
+			continue
+		}
 		if typ == "custom" && t["input_schema"] == nil && (wire == toolSource || wire == toolResponses) {
 			s.addSlot(t, "", true)
 			continue
@@ -125,14 +160,8 @@ func readAPITools(body string, wire apiToolWire, repair bool) *apiToolSet {
 			// Hosted tools are not local functions.
 			continue
 		}
-		if fn, nested := asMap(t["function"]); nested {
-			// A gateway may provide both forms. Diverging values are not a
-			// reliable declaration in either form, including as a donor.
-			for k, v := range fn {
-				if prev, exists := t[k]; exists && !reflect.DeepEqual(prev, v) {
-					return nil
-				}
-			}
+		if conflictingToolFields(t) {
+			return nil
 		}
 		if repair && (wire == toolChat || wire == toolResponses) {
 			s.normalizeFunction(t)
@@ -160,6 +189,54 @@ func readAPITools(body string, wire apiToolWire, repair bool) *apiToolSet {
 		}
 	}
 	return s
+}
+
+// Read only the function/custom members, never the container itself. The
+// recipient keeps its own namespace metadata; a new group is populated with
+// the requested members, not the donor's other tools.
+func (s *apiToolSet) readNamespace(t map[string]any, repair bool) bool {
+	name, _ := t["name"].(string)
+	description, described := t["description"].(string)
+	members, valid := t["tools"].([]any)
+	if strings.TrimSpace(name) == "" || !valid || !described || s.groups[name] != nil {
+		return false
+	}
+	s.groups[name] = t
+	group := toolGroup{name: name, description: description}
+	for _, v := range members {
+		child, ok := asMap(v)
+		if !ok {
+			continue
+		}
+		switch child["type"] {
+		case "function":
+			if conflictingToolFields(child) {
+				return false
+			}
+			if repair {
+				s.normalizeFunction(child)
+			}
+			if fn, ok := asMap(child["function"]); ok && s.wire == toolSource && child["name"] == nil {
+				child = fn
+			}
+			s.indexSlot(child, "parameters", false, group)
+		case "custom":
+			s.indexSlot(child, "", true, group)
+		}
+	}
+	return true
+}
+
+// A gateway may provide both forms. Diverging values are not a reliable
+// declaration in either form, including as a donor.
+func conflictingToolFields(t map[string]any) bool {
+	fn, _ := asMap(t["function"])
+	for k, v := range fn {
+		if prev, exists := t[k]; exists && !reflect.DeepEqual(prev, v) {
+			return true
+		}
+	}
+	return false
 }
 
 // Promote old Chat-shaped entries in Responses, or wrap flat Chat entries.
@@ -204,18 +281,23 @@ func (s *apiToolSet) normalizeFunction(t map[string]any) {
 }
 
 func (s *apiToolSet) addSlot(fields map[string]any, key string, custom bool) {
+	s.indexSlot(fields, key, custom, toolGroup{})
+}
+
+func (s *apiToolSet) indexSlot(fields map[string]any, key string, custom bool, group toolGroup) {
 	name, _ := fields["name"].(string)
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return
 	}
-	if _, duplicate := s.byName[name]; duplicate {
+	ref := toolRef{namespace: group.name, name: name}
+	if _, duplicate := s.byName[ref]; duplicate {
 		// Editing or lending one of two identically named entries is unsafe.
-		s.byName[name] = apiToolSlot{}
+		s.byName[ref] = apiToolSlot{}
 		return
 	}
 	description, _ := fields["description"].(string)
-	def := apiToolDefinition{SessionTool: SessionTool{Name: name, Description: description}, custom: custom}
+	def := apiToolDefinition{SessionTool: SessionTool{Name: name, Description: description}, group: group, custom: custom}
 	if custom {
 		if format, ok := asMap(fields["format"]); ok {
 			def.format = mustJSONString(format)
@@ -228,7 +310,26 @@ func (s *apiToolSet) addSlot(fields map[string]any, key string, custom bool) {
 			def.strict = asString(strict)
 		}
 	}
-	s.byName[name] = apiToolSlot{apiToolDefinition: def, fields: fields, schemaKey: key}
+	// Keep only native declaration options. Do not copy arbitrary metadata
+	// from a different conversation or translate these fields to Chat.
+	if custom || key == "parameters" && fields["type"] == "function" {
+		opts := make(map[string]any)
+		for _, k := range []string{"async", "defer_loading"} {
+			if v, ok := fields[k].(bool); ok {
+				opts[k] = v
+			}
+		}
+		if allowed, ok := fields["allowed_callers"].([]any); ok {
+			opts["allowed_callers"] = allowed
+		}
+		if schema, ok := asMap(fields["output_schema"]); ok && !custom {
+			opts["output_schema"] = schema
+		}
+		if len(opts) != 0 {
+			def.responseOptions = mustJSONString(opts)
+		}
+	}
+	s.byName[ref] = apiToolSlot{apiToolDefinition: def, fields: fields, schemaKey: key}
 }
 
 func extractGeminiToolDeclsFromTool(tool map[string]any) []any {
@@ -249,13 +350,47 @@ func declaredAPITools(body string) []apiToolDefinition {
 	return out
 }
 
+// A recipient can already own the group but be missing one of its members.
+// In that case the donor's parent description will not be used in the patch.
+func (s *apiToolSet) recipient(ref toolRef) apiToolSlot {
+	slot := s.byName[ref]
+	if group := s.groups[ref.namespace]; group != nil {
+		desc, _ := group["description"].(string)
+		slot.group = toolGroup{name: ref.namespace, description: desc}
+	}
+	return slot
+}
+
+// Decide which new groups are safe before making any changes. Two disjoint
+// member names alone are not evidence that incompatible parents can be joined.
+func (s *apiToolSet) supplyAll(defs []apiToolDefinition) map[string]bool {
+	parents := make(map[string]string)
+	conflicts := make(map[string]bool)
+	for _, d := range defs {
+		key := d.group.name
+		if key == "" || s.groups[key] != nil {
+			continue
+		}
+		if desc, known := parents[key]; known && desc != d.group.description {
+			conflicts[key] = true
+		}
+		parents[key] = d.group.description
+	}
+	for _, d := range defs {
+		if !conflicts[d.group.name] {
+			s.supply(d)
+		}
+	}
+	return conflicts
+}
+
 // Only patch missing fields. Original descriptions, schemas, strict flags
 // and provider-specific extensions win over any borrowed definition.
 func (s *apiToolSet) supply(d apiToolDefinition) {
-	if !d.complete() || (d.custom && s.wire != toolResponses) {
+	if !d.complete() || ((d.custom || d.group.name != "") && s.wire != toolResponses) {
 		return
 	}
-	slot, exists := s.byName[d.Name]
+	slot, exists := s.byName[d.ref()]
 	if exists && (slot.fields == nil || slot.custom != d.custom || slot.complete() && !slot.template()) {
 		return
 	}
@@ -277,7 +412,17 @@ func (s *apiToolSet) supply(d apiToolDefinition) {
 			if d.custom {
 				slot.fields["type"] = "custom"
 			}
-			s.tools = append(s.tools, slot.fields)
+			if d.group.name == "" {
+				s.tools = append(s.tools, slot.fields)
+			} else {
+				group := s.groups[d.group.name]
+				if group == nil {
+					group = map[string]any{"type": "namespace", "name": d.group.name, "description": d.group.description}
+					s.groups[d.group.name] = group
+					s.tools = append(s.tools, group)
+				}
+				group["tools"] = append(asSlice(group["tools"]), slot.fields)
+			}
 		case toolClaude:
 			slot.schemaKey = "input_schema"
 			s.tools = append(s.tools, slot.fields)
@@ -304,6 +449,17 @@ func (s *apiToolSet) supply(d apiToolDefinition) {
 	} else if replace || fields[slot.schemaKey] == nil || slot.Parameters == "{}" {
 		fields[slot.schemaKey] = params
 		s.changed = true
+	}
+	if s.wire == toolResponses && d.responseOptions != "" {
+		options, err := common.DecodeUniqueJSON([]byte(d.responseOptions))
+		if opts, ok := asMap(options); err == nil && ok {
+			for k, value := range opts {
+				if _, existing := fields[k]; !existing {
+					fields[k] = value
+					s.changed = true
+				}
+			}
+		}
 	}
 	if d.strict != "" && fields["strict"] == nil && (s.wire == toolResponses || s.wire == toolChat) {
 		fields["strict"] = d.strict == "true"

@@ -26,6 +26,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 	"gorm.io/driver/mysql"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
@@ -569,6 +570,175 @@ func TestAPIHijackToolFillMixedAndScoped(t *testing.T) {
 	require.True(t, ok)
 	require.NoError(t, common.UnmarshalJsonStr(first, &row))
 	require.Equal(t, req, row.RequestBody)
+}
+
+const nsLookup = `{"type":"function","name":"lookup","description":"Find invoice","strict":false,"parameters":{"type":"object","properties":{"key":{"type":"integer","maximum":9007199254740997}},"required":["key"]}}`
+const nsGrammar = `{"type":"custom","name":"annotate","description":"Annotation","format":{"type":"grammar","syntax":"lark","definition":"start: WORD"}}`
+const nsSibling = `{"type":"function","name":"other","description":"Sibling only","parameters":{"type":"object"}}`
+const nsDonor = `{"model":"gpt-5","input":"ordinary","tools":[{"type":"namespace","name":"billing","description":"Invoice actions","tools":[` + nsLookup + `,` + nsGrammar + `,` + nsSibling + `]}]}`
+const nsInput = `[{"type":"function_call","namespace":"billing","name":"lookup","call_id":"c","arguments":"{\"key\":9007199254740993}"}]`
+const nsTarget = `{"model":"gpt-5","input":` + nsInput + `}`
+const nsResponse = `{"output":[{"type":"custom_tool_call","namespace":"billing","name":"annotate","call_id":"c2","input":"note"}]}`
+
+func TestToolFillNamespaceIsolation(t *testing.T) {
+	pool := newSessionToolPool()
+	const top = `{"tools":[` + nsLookup + `]}`
+	pool.addRequestBody("openai", top)
+	pool.addRequestBody("openai", strings.ReplaceAll(nsDonor, "billing", "directory"))
+	// A top-level function of the same name is neither the target nor a source.
+	want := strings.TrimSuffix(nsTarget, "}") + `,"tools":[` + nsLookup + `]}`
+	got, stats := enrichAPITools("openai", "target", want, nil, pool)
+	require.Equal(t, want, got)
+	require.EqualValues(t, 1, stats.Remaining)
+	require.Zero(t, stats.Filled)
+	pool.addRequestBody("openai", nsDonor)
+	got, stats = enrichAPITools("openai", "target", want, nil, pool)
+	require.EqualValues(t, 1, stats.CrossSession)
+	require.JSONEq(t, nsLookup, gjson.Get(got, "tools.0").Raw)
+	require.Equal(t, "billing", gjson.Get(got, "tools.1.name").String())
+	require.JSONEq(t, nsLookup, gjson.Get(got, "tools.1.tools.0").Raw)
+	require.Len(t, gjson.Get(got, "tools.1.tools").Array(), 1)
+	require.NotContains(t, got, "directory")
+	require.Contains(t, got, nsInput)
+	require.Contains(t, got, "9007199254740997")
+	// Both local scopes are complete and neither should change.
+	again, check := enrichAPITools("openai", "target", got, nil, pool)
+	require.Equal(t, got, again)
+	require.Zero(t, check.MissingBefore)
+}
+
+func TestToolFillNamespaceExistingGroup(t *testing.T) {
+	p := newSessionToolPool()
+	p.addRequestBody("openai", nsDonor)
+	const req = `{"model":"gpt-5","input":` + nsInput + `,"tools":[{"type":"namespace","name":"billing","description":"Local description","private_extension":true,"tools":[` + nsSibling + `]}]}`
+	rec := StrictAPIRecord{SessionID: "another", Provider: "openai", RequestBody: req, ResponseBody: nsResponse}
+	got := enrichStrictAPIRecord(&rec, p, 3)
+	require.EqualValues(t, 2, got.Filled)
+	require.EqualValues(t, 2, got.CrossSession)
+	require.Equal(t, nsResponse, rec.ResponseBody)
+	require.Len(t, gjson.Get(rec.RequestBody, "tools").Array(), 1)
+	group := gjson.Get(rec.RequestBody, "tools.0")
+	require.Equal(t, "Local description", group.Get("description").Str)
+	require.True(t, group.Get("private_extension").Bool())
+	require.Len(t, group.Get("tools").Array(), 3)
+	require.JSONEq(t, nsSibling, group.Get("tools.0").Raw)
+	require.JSONEq(t, nsGrammar, group.Get(`tools.#(name=="annotate")`).Raw)
+	require.JSONEq(t, nsLookup, group.Get(`tools.#(name=="lookup")`).Raw)
+	// A group cannot be lent as a bare function or to a different namespace.
+	bare := strings.Replace(nsTarget, `,"namespace":"billing"`, "", 1)
+	no, remaining := enrichAPITools("openai", "another", bare, nil, p)
+	require.Equal(t, bare, no)
+	require.EqualValues(t, 1, remaining.Remaining)
+	// A deferred root function may identify itself as the namespace.
+	deferred := strings.Replace(nsTarget, "billing", "lookup", 1)
+	top := strings.TrimSuffix(deferred, "}") + `,"tools":[` + nsLookup + `]}`
+	no, remaining = enrichAPITools("openai", "another", top, nil, p)
+	require.Equal(t, top, no)
+	require.Zero(t, remaining.MissingBefore)
+	// One call in each namespace counts separately, even with identical names.
+	pair := strings.TrimSuffix(nsInput, "]") + "," + strings.TrimPrefix(strings.Replace(nsInput, "billing", "shipping", 1), "[")
+	both := strings.Replace(nsTarget, nsInput, pair, 1)
+	handled, s := enrichAPITools("openai", "another", both, nil, p)
+	require.EqualValues(t, 2, s.MissingBefore)
+	require.EqualValues(t, 1, s.Filled)
+	require.EqualValues(t, 1, s.Remaining)
+	require.Len(t, gjson.Get(handled, "tools").Array(), 1)
+}
+
+func TestToolFillNamespaceConflicts(t *testing.T) {
+	// Neither parent is present locally. Joining incompatible donor groups
+	// by name would assign an arbitrary description to one of the members.
+	const a = `{"tools":[{"type":"namespace","name":"billing","description":"Invoices","tools":[` + nsLookup + `]}]}`
+	const b = `{"tools":[{"type":"namespace","name":"billing","description":"Unrelated","tools":[` + nsGrammar + `]}]}`
+	for _, order := range [][]string{{a, b}, {b, a}} {
+		p := newSessionToolPool()
+		for _, raw := range order {
+			p.addRequestBody("openai", raw)
+		}
+		got, stats := enrichAPITools("openai", "target", nsTarget, common.RawMessage(nsResponse), p)
+		require.Equal(t, nsTarget, got)
+		require.EqualValues(t, 2, stats.Ambiguous)
+		require.EqualValues(t, 2, stats.Remaining)
+		require.Equal(t, nsTarget, completeConversationRequestBody("openai", nsTarget, nsResponse, order...))
+	}
+	// The recipient's own namespace description wins. Identical candidate
+	// functions then describe just one possible patch, not a conflict.
+	p := newSessionToolPool()
+	p.addRequestBody("openai", a)
+	p.addRequestBody("openai", strings.Replace(a, "Invoices", "Another description", 1))
+	const local = `{"input":` + nsInput + `,"tools":[{"type":"namespace","name":"billing","description":"Local","tools":[]}]}`
+	got, stats := enrichAPITools("openai", "target", local, nil, p)
+	require.EqualValues(t, 1, stats.CrossSession)
+	require.Equal(t, "Local", gjson.Get(got, "tools.0.description").Str)
+	require.JSONEq(t, nsLookup, gjson.Get(got, "tools.0.tools.0").Raw)
+	p.addRequestBody("openai", strings.Replace(a, "Find invoice", "Other operation", 1))
+	got, stats = enrichAPITools("openai", "target", local, nil, p)
+	require.Equal(t, local, got)
+	require.EqualValues(t, 1, stats.Ambiguous)
+}
+
+func TestToolFillNamespaceFunctionOptions(t *testing.T) {
+	const opts = `"output_schema":{"type":"integer","maximum":9007199254740997},"allowed_callers":["direct"],"async":false,"defer_loading":true`
+	decl := strings.TrimSuffix(nsLookup, "}") + "," + opts + "}"
+	donor := strings.Replace(nsDonor, nsLookup, decl, 1)
+	p := newSessionToolPool()
+	p.addRequestBody("openai", donor)
+	got, stats := enrichAPITools("openai", "target", nsTarget, nil, p)
+	require.EqualValues(t, 1, stats.Filled)
+	require.JSONEq(t, decl, gjson.Get(got, "tools.0.tools.0").Raw)
+	require.Equal(t, "9007199254740997", gjson.Get(got, "tools.0.tools.0.output_schema.maximum").Raw)
+	p.addRequestBody("openai", strings.Replace(donor, `"defer_loading":true`, `"defer_loading":false`, 1))
+	got, stats = enrichAPITools("openai", "target", nsTarget, nil, p)
+	require.Equal(t, nsTarget, got)
+	require.EqualValues(t, 1, stats.Ambiguous)
+}
+
+func TestAPIHijackToolFillNamespaceGzip(t *testing.T) {
+	setupConversationExportJobTestDB(t)
+	setCrossSessionToolFill(t, true)
+	const now = int64(1710000000)
+	const done = `{"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}]}`
+	for _, entry := range []struct {
+		id        string
+		owner     int
+		req, resp string
+	}{
+		{"same-id", 77, nsTarget, nsResponse},
+		{"same-id", 78, strings.Replace(nsDonor, "Find invoice", "Wrong context", 1), done},
+		{"same-id", 77, nsDonor, done},
+	} {
+		require.NoError(t, model.CreateConversationLog(&model.ConversationLog{
+			CreatedAt: now, UserId: entry.owner, SessionId: entry.id, Provider: "openai", RelayFormat: "openai_responses",
+			RequestPath: "/v1/responses", RequestBody: entry.req, ResponseBody: entry.resp, RequestTime: now, ResponseTime: now + 1,
+			ValidationStatus: ConversationValidationValid,
+		}))
+	}
+	out := t.TempDir()
+	job := &model.ConversationExportJob{CreatedAt: now, UpdatedAt: now, JobId: "job-groups", Mode: conversation_log_setting.ExportModeAPIHijackJSONL, FilterJSON: "{}", ShardTargetBytes: 1 << 20, ShardMaxBytes: 1 << 20, Status: model.ConversationExportJobStatusRunning, OutputDirectory: out, Trigger: "manual"}
+	require.NoError(t, model.CreateConversationExportJob(job))
+	require.NoError(t, executeExportJob(context.Background(), job))
+	data, err := os.ReadFile(filepath.Join(out, "manifest.json"))
+	require.NoError(t, err)
+	var m TopManifest
+	require.NoError(t, common.Unmarshal(data, &m))
+	require.Len(t, m.Shards, 1)
+	lines := strings.Split(strings.TrimSpace(string(readGzipBytes(t, filepath.Join(out, m.Shards[0].File)))), "\n")
+	require.Len(t, lines, 3)
+	var row StrictAPIRecord
+	require.NoError(t, common.UnmarshalJsonStr(lines[0], &row))
+	require.Contains(t, row.RequestBody, nsInput)
+	require.Equal(t, nsResponse, row.ResponseBody)
+	var parsed dto.OpenAIResponsesRequest
+	require.NoError(t, common.UnmarshalJsonStr(row.RequestBody, &parsed))
+	defs := parsed.GetToolsMap()
+	require.Len(t, defs, 1)
+	require.Equal(t, "namespace", defs[0]["type"])
+	require.Equal(t, "billing", defs[0]["name"])
+	require.Equal(t, "Invoice actions", defs[0]["description"])
+	require.Len(t, defs[0]["tools"], 2, "do not copy uncalled siblings")
+	require.JSONEq(t, nsLookup, gjson.Get(row.RequestBody, `tools.0.tools.#(name=="lookup")`).Raw)
+	require.JSONEq(t, nsGrammar, gjson.Get(row.RequestBody, `tools.0.tools.#(name=="annotate")`).Raw)
+	require.Equal(t, &ConversationToolFillStats{CheckedRecords: 3, GapRecords: 1, MissingBefore: 2, Filled: 2, SameSession: 2, FillRate: 1}, m.Summary.ToolFill)
 }
 
 func TestToolFillPriorityAndConflicts(t *testing.T) {
